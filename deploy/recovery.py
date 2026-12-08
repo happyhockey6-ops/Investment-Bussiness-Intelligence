@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from datetime import UTC, datetime
@@ -72,7 +73,55 @@ def check_database_sources(database, directory):
         return check_sources(csv.reader(rows), directory)
 
 
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise ValueError("Expected a positive integer")
+    return number
+
+
+def backup_sets(root):
+    return sorted(
+        (
+            p
+            for p in root.iterdir()
+            if re.fullmatch(r"[0-9]{8}T[0-9]{12}Z", p.name) and not p.is_symlink() and p.is_dir()
+        ),
+        reverse=True,
+    )
+
+
+def verify_set(folder):
+    entries = list(folder.iterdir())
+    if {p.name for p in entries} != {*FILES, "manifest.json"} or any(
+        p.is_symlink() or not p.is_file() for p in entries
+    ):
+        raise ValueError("Unexpected backup set contents")
+    verify_manifest(folder)
+
+
+def apply_retention(newest, keep):
+    sets = backup_sets(BACKUPS)
+    if not sets or sets[0] != newest:
+        raise ValueError("Backup clock/order mismatch; retention stopped")
+    verify_set(newest)
+    verified = [newest]
+    for folder in sets[1:]:
+        try:
+            verify_set(folder)
+        except (ValueError, TypeError, KeyError, FileNotFoundError):
+            print(f"Retaining unverified set for inspection: {folder.name}", file=sys.stderr)
+        else:
+            verified.append(folder)
+    for folder in verified[keep:]:
+        shutil.rmtree(folder)
+
+
 def backup():
+    keep = positive(os.environ.get("TRUSTY_BACKUP_KEEP", "14"))
+    minimum = positive(os.environ.get("TRUSTY_BACKUP_MIN_MIB", "1024"))
+    if shutil.disk_usage(BACKUPS).free < minimum * 1024**2:
+        raise ValueError("Insufficient free space in the backup directory")
     commit = os.environ["TRUSTY_CODE_COMMIT"]
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Rebuild with TRUSTY_CODE_COMMIT set to git rev-parse HEAD")
@@ -98,6 +147,7 @@ def backup():
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         verify_manifest(folder)
         folder.rename(BACKUPS / name)
+    apply_retention(BACKUPS / name, keep)
     print(f"Verified backup set: {name}")
 
 

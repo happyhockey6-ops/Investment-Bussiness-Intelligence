@@ -1,4 +1,4 @@
-# Install Trusty on your own computer
+# Install Trusty on a private computer or shared server
 
 Use an always-on computer you control, Docker Engine 28+ with Compose v2
 (or current Docker Desktop), Git, OpenSSL, and Tailscale on both the host
@@ -6,6 +6,23 @@ and your phone. On Windows use Docker Desktop's WSL2 integration and run
 the shell commands inside WSL2. Install Tailscale on the host that accepts
 the loopback connection. The procedure uses your own disk and a personal
 tailnet. It needs no cloud host, AI subscription or domain.
+
+For the shared Ubuntu server complete the [read-only preflight](server-preflight.md)
+first. The default project is `trusty` with a dedicated bridge. Each container
+has a one-CPU ceiling, 128 PIDs and rotated JSON logs (10 MB × 3). Database,
+single-worker app and individual tools have 768, 512 and 768 MiB ceilings.
+Override the resource variables in deploy/.env.example only after measuring
+headroom. Run one tool at a time; even queued processes consume resources.
+During builds allow extra memory and schedule away from other workloads.
+PostgreSQL uses 192 MB shared buffers, a 512 MB planner cache estimate,
+8 MB work memory per operation, 64 MB maintenance memory and 30 connections.
+Memory limits are ceilings, not reservations.
+
+All containers drop all capabilities and disable privilege escalation.
+The pinned DB image initializes and restarts as its native postgres user on
+a Docker-managed named volume. No root-to-postgres switch or ownership repair
+is needed. An existing data directory must already be owned by that user.
+Investigate permission failures before changing ownership on a shared host.
 
 ## Prepare a private checkout
 
@@ -60,11 +77,34 @@ ingest commands contact the SEC. Repeat `--ticker` to ingest more companies.
 
 ## Connect privately
 
-Sign in to the same private tailnet on both devices. Use a one-user tailnet
-or configure Tailscale grants so only your identity can reach this host on
-443. Remove broader allow rules that would grant other members access.
-This application has no login of its own. Check the host's existing Serve
-configuration before assigning the HTTPS endpoint.
+Use two named tailnet identities. Trusty's login boundary is Tailscale:
+every authorized device and local host user must be trusted. Enable device
+approval, review existing approved devices and tag the server `tag:trusty`.
+Use a one-time, short-lived enrollment key. Tagged devices often have node
+key expiry disabled by default; review that setting and schedule renewal if
+enabled. Keep expiry on personal clients. Restrict tag ownership to admins.
+
+Merge this example into the existing tailnet policy after replacing both
+example identities. Grants are additive. Remove overlapping broad grants or
+ACLs including default allow-all before relying on this restriction. Verify
+in policy tests that each user can reach only TCP 443 on this tag, and an
+unrelated identity cannot. Keep other workloads' rules intact.
+
+```json
+{
+  "tagOwners": {"tag:trusty": ["autogroup:admin"]},
+  "grants": [{
+    "src": ["owner@example.com", "researcher@example.com"],
+    "dst": ["tag:trusty"],
+    "ip": ["tcp:443"]
+  }]
+}
+```
+
+To revoke access remove the identity from the grant, revoke its approved
+devices and sessions, and retest from that identity. Inspect existing Serve
+routes before allocating the endpoint. Never map a public reverse proxy
+to Trusty's loopback port. Verify UFW and Docker NAT per the preflight.
 
 ```sh
 tailscale serve --bg 8000
@@ -152,3 +192,73 @@ Budget disk space for both databases, staged snapshots and the backup.
 The prior database is retained under the name printed at success. Keep it
 until recovery is confirmed. Start the app using the matching code revision,
 check health and open a company page. Migrate explicitly only when upgrading.
+
+## Retention and private off-site pull
+
+The backup checks free space before starting (default 1,024 MiB). Allow more
+than a full set plus normal growth. After publishing and verifying a new set
+it retains the newest 14 verified sets by UTC name. Partial sets and unrelated
+directories are outside rotation. Damaged sets are preserved and reported. Investigate errors and free-space warnings;
+a failed new backup cannot trigger pruning.
+
+By default **pull** one completed set from the owner's computer over Tailscale.
+Keep private SSH keys only on the owner device. The Trusty tag admits only
+HTTPS. Use a separately authorized private management path, for example an
+existing tailnet SSH bastion with access to the server's private management
+IP. Grant only the owner access to that bastion. Do not open port 22 on the
+Trusty tag or add public ingress. If no such path exists, arrange it before
+installation. On the server use a dedicated read-only rsync account restricted
+to the backup tree (forced `rrsync -ro`, no forwarding or interactive login);
+grant it read/traverse access to new UID-10001 sets via a restricted read-only
+export or an operator-prepared private staging copy. Confirm it can read the
+selected set. Verify both SSH host keys. The Singapore host holds no key to
+the owner's computer.
+
+From a private encrypted disk on the owner computer, select the exact UTC
+name printed by a successful backup. Substitute your management aliases.
+Run the following as a single shell script; publish the local copy only after
+both hashes match. Keep independent retention off-site. Repeat the monthly
+restore rehearsal using this disk as TRUSTY_BACKUP_DIR.
+
+```sh
+set -eu
+umask 077
+SET=20261116T020000000000Z
+test ! -e "$SET"
+stage=$(mktemp -d ./.incoming-XXXXXXXX)
+rsync -rt -e 'ssh -J owner@bastion.tailnet.ts.net' \
+  "backup-reader@server-private:$SET/" "$stage/"
+python3 - "$stage" <<'PYOFF'
+import hashlib, json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+manifest = json.loads((p / "manifest.json").read_text())
+for name in ("database.dump", "snapshots.tar.gz"):
+    with (p / name).open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != manifest["sha256"][name]:
+            raise SystemExit(f"Hash mismatch: {name}")
+PYOFF
+mv "$stage" "$SET"
+```
+
+After validating a restore, verifying the off-site copy and obtaining operator
+confirmation, list prior databases with `docker compose exec db psql -U ibi -d
+postgres -c '\l trusty_previous_*'`. Match the full name printed by restore.
+Remove just that confirmed name with `docker compose exec db dropdb -U ibi
+--interactive trusty_previous_EXACTHEX`. Never use a wildcard for deletion.
+
+## Read-only monitoring
+
+Run `scripts/trusty-healthcheck.sh` from a trusted operator account with Docker
+access and read access to backup sets. It reads Compose configuration privately,
+checks app and DB health, loopback HTTP, SQL, missing source hashes, the newest
+set's hashes and age (default 36 hours), and free space on both the database and backup filesystems.
+One FAIL line makes the exit status nonzero. A missing source SHA-256 prevents
+backup; investigate the archived evidence before retrying. The monitor never
+repairs data. Run off-peak since checking both hashes reads the full set.
+For example place this in that account's crontab and review journal output
+with `journalctl -t trusty-health`. Docker restart policies handle process
+exits; an unhealthy running process still needs operator attention.
+
+```cron
+30 3 * * * /absolute/path/to/checkout/scripts/trusty-healthcheck.sh 2>&1 | logger -t trusty-health
+```

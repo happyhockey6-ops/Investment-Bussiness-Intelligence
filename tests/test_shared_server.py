@@ -19,7 +19,8 @@ def test_shared_host_contract():
     for name, service in cfg["services"].items():
         group = name.upper() if name in {"db", "app"} else "TOOL"
         memory = "512m" if name == "app" else "768m"
-        assert service["mem_limit"] == "${TRUSTY_" + group + "_MEMORY:-" + memory + "}"
+        mem_group = "TELEGRAM" if name == "telegram" else group
+        assert service["mem_limit"] == "${TRUSTY_" + mem_group + "_MEMORY:-" + memory + "}"
         assert service["cpus"] == "${TRUSTY_" + group + "_CPUS:-1.0}"
         assert service["pids_limit"] == "${TRUSTY_PIDS_LIMIT:-128}"
         assert service["logging"] == {
@@ -87,7 +88,20 @@ def test_low_disk_stops_before_database_or_retention(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "failure",
-    ["none", "app", "db", "http", "sql", "hash", "old", "disk", "corrupt", "config", "dbdisk"],
+    [
+        "none",
+        "app",
+        "db",
+        "http",
+        "sql",
+        "hash",
+        "old",
+        "disk",
+        "corrupt",
+        "config",
+        "dbdisk",
+        "telegram",
+    ],
 )
 def test_monitor_commands(tmp_path, monkeypatch, capsys, failure):
     folder = make_set(tmp_path, datetime.now(UTC) - timedelta(hours=40 if failure == "old" else 1))
@@ -101,6 +115,13 @@ def test_monitor_commands(tmp_path, monkeypatch, capsys, failure):
             return json.dumps(
                 {
                     "services": {
+                        "telegram": {
+                            "environment": {
+                                "IBI_TELEGRAM_BOT_TOKEN": "configured"
+                                if failure == "telegram"
+                                else ""
+                            }
+                        },
                         "backup": {
                             "environment": {
                                 "TRUSTY_BACKUP_MIN_MIB": "1",
@@ -112,6 +133,9 @@ def test_monitor_commands(tmp_path, monkeypatch, capsys, failure):
                     }
                 }
             )
+        if args[-1] == "check":
+            assert failure == "telegram" and "ibi.telegram" in args
+            raise subprocess.CalledProcessError(1, args)
         if "df" in args:
             free = 0 if failure == "dbdisk" else 20000
             return f"/dev/test 25000 5000 {free} 20% /data"
@@ -132,7 +156,7 @@ def test_monitor_commands(tmp_path, monkeypatch, capsys, failure):
     monkeypatch.setattr(health.shutil, "disk_usage", lambda p: usage)
     assert health.main() == int(failure != "none")
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 8
+    assert len(lines) == 8 + int(failure == "telegram")
     assert sum(line.startswith("FAIL") for line in lines) == (
         4 if failure == "config" else int(failure != "none")
     )

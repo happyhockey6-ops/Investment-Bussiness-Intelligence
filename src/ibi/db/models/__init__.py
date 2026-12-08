@@ -22,6 +22,7 @@ from ibi.db.models.provider import ProviderCallRecord
 from ibi.db.models.research import ResearchRecord
 from ibi.db.models.security_listing import SecurityListingRecord
 from ibi.db.models.source import SourceDocumentRecord
+from ibi.db.models.telegram import TelegramDelivery, TelegramRun
 from ibi.db.models.thesis import ScenarioRecord, ThesisRecord
 
 __all__ = [
@@ -47,5 +48,7 @@ __all__ = [
     "SecurityListingRecord",
     "SourceDocumentRecord",
     "ScenarioRecord",
+    "TelegramDelivery",
+    "TelegramRun",
     "ThesisRecord",
 ]

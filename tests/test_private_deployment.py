@@ -28,7 +28,12 @@ def test_compose_privacy_and_persistence():
         assert "network_mode" not in service
         if name != "app":
             assert not service.get("ports")
-        if name not in {"app", "db"}:
+        if name == "telegram":
+            assert service["profiles"] == ["telegram"]
+            assert service["entrypoint"] == ["python", "-m", "ibi.telegram", "serve"]
+            assert "expose" not in service
+            assert "maintenance:/var/lock/trusty:ro" in service["volumes"]
+        elif name not in {"app", "db"}:
             assert service["profiles"] == ["tools"]
             assert service["entrypoint"][:3] == ["flock", "--exclusive", "/var/lock/trusty"]
             assert "maintenance:/var/lock/trusty:ro" in service["volumes"]
@@ -37,7 +42,7 @@ def test_compose_privacy_and_persistence():
         ]
         if name in {"app", "backup"}:
             assert snapshots == ["snapshots:/var/lib/trusty/raw:ro"]
-        elif name in {"ingest", "listings", "restore"}:
+        elif name in {"ingest", "listings", "restore", "telegram"}:
             assert snapshots == ["snapshots:/var/lib/trusty/raw"]
         else:
             assert not snapshots

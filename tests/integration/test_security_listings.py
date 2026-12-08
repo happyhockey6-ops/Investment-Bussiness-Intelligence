@@ -434,6 +434,11 @@ def test_migration_round_trip_and_downgrade_drops_only_new_table(database):
     command.check(config)
     refresh(database)
     before_docs = all_rows(engine, SourceDocumentRecord)
+    telegram_tables = {"telegram_runs", "telegram_deliveries"}
+    head_tables = set(inspect(engine).get_table_names())
+    assert telegram_tables <= head_tables
+    command.downgrade(config, "d6f8a1b2c390")
+    assert set(inspect(engine).get_table_names()) == head_tables - telegram_tables
     old_tables = set(inspect(engine).get_table_names()) - {"security_listings"}
     command.downgrade(config, PREVIOUS)
     assert set(inspect(engine).get_table_names()) == old_tables

@@ -16,6 +16,7 @@ import re
 from functools import lru_cache
 from ipaddress import ip_address
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -44,6 +45,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     environment: Environment = "development"
@@ -75,6 +77,66 @@ class Settings(BaseSettings):
             "code — gitignored."
         ),
     )
+
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_ids: SecretStr | None = None
+    telegram_watchlist: str | None = None
+    telegram_timezone: str = "UTC"
+    telegram_send_at: str = "07:30"
+    telegram_lookback_days: int = Field(default=7, ge=1, le=30)
+
+    @field_validator("telegram_bot_token")
+    @classmethod
+    def validate_bot_token(cls, value):
+        if value is not None and not re.fullmatch(
+            r"[0-9]+:[A-Za-z0-9_-]+", value.get_secret_value()
+        ):
+            raise ValueError("Invalid Telegram token")
+        return value
+
+    @field_validator("telegram_chat_ids")
+    @classmethod
+    def validate_recipients(cls, value):
+        if value is not None:
+            ids = [item.strip() for item in value.get_secret_value().split(",")]
+            if (
+                not 1 <= len(ids) <= 2
+                or len(set(ids)) != len(ids)
+                or not all(re.fullmatch(r"[1-9][0-9]{0,18}", i) for i in ids)
+            ):
+                raise ValueError("Expected one or two distinct private chat identifiers")
+            return SecretStr(",".join(ids))
+        return value
+
+    @field_validator("telegram_watchlist")
+    @classmethod
+    def validate_watchlist(cls, value):
+        if value is None:
+            return None
+        items = list(dict.fromkeys(i.strip().upper() for i in value.split(",")))
+        if not 1 <= len(items) <= 25 or not all(
+            re.fullmatch(r"(?:CIK)?[0-9]{1,10}|[A-Z][A-Z0-9]*(?:[.-][A-Z0-9]+)*", i)
+            and len(i) <= 32
+            for i in items
+        ):
+            raise ValueError("Expected 1–25 tickers or CIKs")
+        return ",".join(items)
+
+    @field_validator("telegram_timezone")
+    @classmethod
+    def validate_zone(cls, value):
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError:
+            raise ValueError("Unknown Telegram timezone") from None
+        return value
+
+    @field_validator("telegram_send_at")
+    @classmethod
+    def validate_time(cls, value):
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            raise ValueError("Expected HH:MM local time")
+        return value
 
     deployment: Literal["local", "container"] = "local"
     api_host: str = "127.0.0.1"
@@ -138,9 +200,7 @@ class Settings(BaseSettings):
                 f"'{self.ai_provider}', not 'claude'."
             )
         if self.anthropic_api_key is None:
-            raise RuntimeError(
-                "IBI_AI_PROVIDER=claude but ANTHROPIC_API_KEY is not set."
-            )
+            raise RuntimeError("IBI_AI_PROVIDER=claude but ANTHROPIC_API_KEY is not set.")
         return self.anthropic_api_key
 
 

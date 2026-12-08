@@ -92,6 +92,22 @@ services:
       PGOPTIONS: "-c default_transaction_read_only=on"
     volumes:
       - snapshots:/var/lib/trusty/raw:ro
+  telegram:
+    <<: *writer
+    profiles: [telegram]
+    restart: unless-stopped
+    entrypoint: [python, -m, ibi.telegram, serve]
+    healthcheck: {disable: true}
+    mem_limit: ${TRUSTY_TELEGRAM_MEMORY:-768m}
+    environment:
+      <<: *settings
+      IBI_SEC_USER_AGENT: ${IBI_SEC_USER_AGENT:-}
+      IBI_TELEGRAM_BOT_TOKEN: ${IBI_TELEGRAM_BOT_TOKEN:-}
+      IBI_TELEGRAM_CHAT_IDS: ${IBI_TELEGRAM_CHAT_IDS:-}
+      IBI_TELEGRAM_WATCHLIST: ${IBI_TELEGRAM_WATCHLIST:-}
+      IBI_TELEGRAM_TIMEZONE: ${IBI_TELEGRAM_TIMEZONE:-UTC}
+      IBI_TELEGRAM_SEND_AT: ${IBI_TELEGRAM_SEND_AT:-07:30}
+      IBI_TELEGRAM_LOOKBACK_DAYS: ${IBI_TELEGRAM_LOOKBACK_DAYS:-7}
   migrate:
     <<: *tool
     command: [alembic, upgrade, head]

@@ -262,3 +262,43 @@ exits; an unhealthy running process still needs operator attention.
 ```cron
 30 3 * * * /absolute/path/to/checkout/scripts/trusty-healthcheck.sh 2>&1 | logger -t trusty-health
 ```
+
+## Telegram daily report
+
+Create a private bot with BotFather. Each authorized user opens a private chat
+with the bot to permit delivery. Obtain their positive numeric user/chat ID
+privately from a trusted Telegram client or their own Telegram data export.
+The service accepts no commands and never polls for updates. Keep the token
+and IDs only in the server's mode-0600 .env. Configure the commented Telegram
+settings in deploy/.env.example. Choose one or two distinct private IDs, up
+to 25 exact ticker/CIK entries, an IANA timezone, HH:MM and a 1–30 day
+lookback. The default is 07:30 UTC with a seven-calendar-day window.
+
+Refresh the SEC listings directory as described above. From the reviewed
+checkout, during the approved installation window:
+
+```sh
+docker compose build telegram migrate
+docker compose run --rm migrate
+docker compose run --rm telegram run-once --dry-run
+docker compose --profile telegram up -d telegram
+```
+
+Dry-run refreshes stored SEC data and metrics under the maintenance lock, then
+prints the preview by slot. It sends nothing and writes no receipts. Allow
+headroom for the additional 768 MiB container. No inbound port is needed.
+The outbound destinations are the existing SEC APIs and api.telegram.org.
+A refresh failure is disclosed even if stored filings can still be reported.
+
+On spring-forward days delivery moves to the next valid local minute; on a
+repeated time it runs at the first occurrence. A late start catches up today's
+missing recipients. Failed sends can be retried with run-once. Receipts are
+committed only after the entire digest for that recipient succeeds. A partial
+send, lost response or crash before commit can repeat messages. Up to ten parts
+are sent; deferred filings remain eligible within the lookback window.
+The host health check tests all configured recipients for the latest due day.
+
+To revoke access, stop the service, remove the recipient from .env and recreate
+the service with the profile enabled. To rotate the token, revoke it in BotFather,
+replace it privately and recreate the service. A token or recipient change
+starts fresh delivery history for that fingerprint, including recent filings.

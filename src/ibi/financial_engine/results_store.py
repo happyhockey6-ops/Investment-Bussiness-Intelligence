@@ -779,3 +779,37 @@ __all__ = [
     "read_pinned",
     "require_values",
 ]
+
+
+def filing_calculations(session: Session, entity_id: str, accession: str, as_of: datetime):
+    """Read stored, still-resolved values attributable to this exact filing."""
+    row = MetricResultRecord
+    candidates = session.scalars(
+        select(row)
+        .where(
+            row.entity_id == entity_id,
+            row.basis_accession == accession,
+            row.status == "value",
+            row.effective_from <= as_of,
+        )
+        .order_by(row.metric_id, row.period_end_date, row.id)
+    )
+    for candidate in candidates:
+        versions = VersionPair(candidate.calculation_version, candidate.selection_policy_version)
+        current = read_current(
+            session,
+            entity_id,
+            candidate.metric_id,
+            candidate.start_date,
+            candidate.period_end_date,
+            as_of,
+            versions=versions,
+        )
+        if isinstance(current, ResolvedMetric) and current.result_id == candidate.id:
+            yield (
+                candidate.metric_id,
+                current.value,
+                candidate.unit,
+                candidate.period_end_date,
+                candidate.calculation_version,
+            )

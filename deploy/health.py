@@ -52,7 +52,17 @@ def main():
 
     try:
         services = json.loads(
-            output("docker", "compose", "--profile", "tools", "config", "--format", "json")
+            output(
+                "docker",
+                "compose",
+                "--profile",
+                "tools",
+                "--profile",
+                "telegram",
+                "config",
+                "--format",
+                "json",
+            )
         )["services"]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         services = {}
@@ -108,6 +118,24 @@ def main():
         return available_kib >= setting("TRUSTY_BACKUP_MIN_MIB") * 1024
 
     check("database filesystem free space", database_disk)
+    if services.get("telegram", {}).get("environment", {}).get("IBI_TELEGRAM_BOT_TOKEN"):
+        check(
+            "Telegram sent for each recipient on latest due local date",
+            lambda: (
+                output(
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "telegram",
+                    "python",
+                    "-m",
+                    "ibi.telegram",
+                    "check",
+                )
+                == ""
+            ),
+        )
     return int(bool(failures))
 
 

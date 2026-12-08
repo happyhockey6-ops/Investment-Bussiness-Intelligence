@@ -121,7 +121,7 @@ def test_startup_only_reads_schema(monkeypatch, state):
     monkeypatch.setattr(entry.uvicorn, "run", serve)
     if state == "head":
         entry.main()
-        assert serve.call_args.kwargs == {"host": "::1", "port": 8765}
+        assert serve.call_args.kwargs == {"host": "::1", "port": 8765, "workers": 1}
     else:
         with pytest.raises(RuntimeError, match="docker compose run --rm migrate"):
             entry.main()

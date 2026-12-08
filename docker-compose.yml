@@ -1,3 +1,14 @@
+name: trusty
+x-isolation: &isolation
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: ${TRUSTY_PIDS_LIMIT:-128}
+  networks: [private]
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
 x-settings: &settings
   IBI_DATABASE_URL: postgresql+psycopg://ibi:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/ibi
   IBI_RAW_DATA_DIR: /var/lib/trusty/raw
@@ -5,6 +16,9 @@ x-settings: &settings
   IBI_LOG_LEVEL: ${IBI_LOG_LEVEL:-INFO}
   IBI_LOG_FORMAT: ${IBI_LOG_FORMAT:-json}
 x-runtime: &runtime
+  <<: *isolation
+  mem_limit: ${TRUSTY_TOOL_MEMORY:-768m}
+  cpus: ${TRUSTY_TOOL_CPUS:-1.0}
   build:
     context: .
     target: app
@@ -33,12 +47,16 @@ x-recovery: &recovery
     target: recovery
     args:
       TRUSTY_CODE_COMMIT: ${TRUSTY_CODE_COMMIT:?set to git rev-parse HEAD}
-  environment:
+  environment: &recovery_env
     PGUSER: ibi
     PGHOST: db
     PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
 services:
   db:
+    <<: *isolation
+    user: postgres
+    mem_limit: ${TRUSTY_DB_MEMORY:-768m}
+    cpus: ${TRUSTY_DB_CPUS:-1.0}
     image: postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
     restart: unless-stopped
     environment:
@@ -51,7 +69,8 @@ services:
       - |
         case "$$POSTGRES_PASSWORD" in *[!0-9a-fA-F]*) echo 'Generate a hex POSTGRES_PASSWORD (see docs/deploy.md)' >&2; exit 1;; esac
         test "$${#POSTGRES_PASSWORD}" -ge 32 || { echo 'POSTGRES_PASSWORD too short' >&2; exit 1; }
-        exec docker-entrypoint.sh postgres
+        exec docker-entrypoint.sh postgres -c shared_buffers=192MB -c effective_cache_size=512MB \
+          -c work_mem=8MB -c maintenance_work_mem=64MB -c max_connections=30
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -61,6 +80,8 @@ services:
       retries: 20
   app:
     <<: *runtime
+    mem_limit: ${TRUSTY_APP_MEMORY:-512m}
+    cpus: ${TRUSTY_APP_CPUS:-1.0}
     restart: unless-stopped
     ports: ["127.0.0.1:${IBI_API_PORT:-8000}:8000"]
     environment:
@@ -83,6 +104,11 @@ services:
     command: []
   backup:
     <<: *recovery
+    environment:
+      <<: *recovery_env
+      TRUSTY_BACKUP_KEEP: ${TRUSTY_BACKUP_KEEP:-14}
+      TRUSTY_BACKUP_MIN_MIB: ${TRUSTY_BACKUP_MIN_MIB:-1024}
+      TRUSTY_BACKUP_MAX_AGE_HOURS: ${TRUSTY_BACKUP_MAX_AGE_HOURS:-36}
     entrypoint: [flock, --exclusive, /var/lock/trusty, python3, recovery.py, backup]
     volumes:
       - maintenance:/var/lock/trusty:ro
@@ -106,3 +132,5 @@ volumes:
   pgdata: {}
   snapshots: {}
   maintenance: {}
+networks:
+  private: {}

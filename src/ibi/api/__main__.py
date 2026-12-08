@@ -26,7 +26,7 @@ def main() -> None:
         check_schema(engine)
     finally:
         engine.dispose()
-    uvicorn.run(create_app(), host=settings.api_host, port=settings.api_port)
+    uvicorn.run(create_app(), host=settings.api_host, port=settings.api_port, workers=1)
 
 
 if __name__ == "__main__":

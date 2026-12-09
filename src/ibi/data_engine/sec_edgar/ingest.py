@@ -18,7 +18,7 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal, DecimalException
@@ -128,16 +128,24 @@ class DuplicateFactConflict(ValidationError):
 
 @dataclass(frozen=True, slots=True)
 class SnapshotOutcome:
-    disposition: Literal["archived", "unchanged", "baseline_unusable", "unavailable"]
+    disposition: Literal[
+        "archived",
+        "unchanged",
+        "baseline_unusable",
+        "unavailable",
+        "not_fetched",
+        "fetched",
+        "fetch_failed",
+    ]
     url: str | None
     sha256: str | None = None
     byte_length: int | None = None
     source_document_id: int | None = None
 
 
-def _unavailable(entity_id):
+def _initial_snapshots(entity_id, disposition="unavailable"):
     return {
-        label: SnapshotOutcome("unavailable", template.format(cik=entity_id))
+        label: SnapshotOutcome(disposition, template.format(cik=entity_id))
         for label, template in (
             ("submissions", SUBMISSIONS_URL),
             ("companyfacts", COMPANYFACTS_URL),
@@ -453,7 +461,7 @@ def ingest_entity(
     _ensure_entity(session, entity)
 
     result.snapshots = (
-        snapshot_outcomes if snapshot_outcomes is not None else _unavailable(entity.entity_id)
+        snapshot_outcomes if snapshot_outcomes is not None else _initial_snapshots(entity.entity_id)
     )
     reused = {}
     bodies: dict[str, dict] = {}
@@ -631,12 +639,14 @@ def run_ingestion(
     client: SecHttpClient | None = None,
     skip_unchanged: bool = False,
     snapshot_outcomes: dict[str, SnapshotOutcome] | None = None,
+    on_staged: Callable[[Session, IngestResult], None] | None = None,
 ) -> IngestSummary:
     """Ingest explicit companies/tickers or, by default, FIXED_UNIVERSE.
 
     The legacy Python call remains ingestion-only; the CLI enables metric
     builds. Resolver failures, fetch failures, writes and commits are isolated
     per request. Both fetches finish before the company's write session/lock.
+    on_staged runs inside each company transaction before commit.
     Metric builds commit separately; a build failure retains committed facts.
     Interruptions/cancellation propagate. No name-search fallback is allowed.
     """
@@ -659,8 +669,8 @@ def run_ingestion(
         if snapshot_outcomes is not None:
             snapshot_outcomes.clear()
 
-        def observe(label, url, digest, length=None):
-            snapshot_outcomes[label] = SnapshotOutcome("unavailable", url, digest, length)
+        def observe(label, url, disposition, digest=None, length=None):
+            snapshot_outcomes[label] = SnapshotOutcome(disposition, url, digest, length)
 
         resolution = None
         stage = "resolution" if query is not None else "fetch"
@@ -697,6 +707,8 @@ def run_ingestion(
                     ticker=resolution.ticker,
                 )
             stage = "fetch"
+            if snapshot_outcomes is not None:
+                snapshot_outcomes.update(_initial_snapshots(entity.entity_id, "not_fetched"))
             raw_records = _fetch_records(
                 connector,
                 entity.entity_id,
@@ -727,13 +739,15 @@ def run_ingestion(
                         else None
                     ),
                 )
+                if on_staged is not None:
+                    on_staged(session, result)
             result.ingestion_committed = True
-        except Exception as e:
+        except BaseException as e:
             if snapshot_outcomes is not None:
                 for label, snapshot in snapshot_outcomes.items():
                     if snapshot.disposition != "unchanged":
                         snapshot_outcomes[label] = replace(snapshot, source_document_id=None)
-            if isinstance(e, (MemoryError, InterruptedError)):
+            if not isinstance(e, Exception) or isinstance(e, (MemoryError, InterruptedError)):
                 raise
             # The refresh audit records controlled summaries. Legacy callers
             # retain their existing diagnostics.
@@ -761,7 +775,7 @@ def run_ingestion(
                 snapshots=(
                     snapshot_outcomes
                     if snapshot_outcomes is not None
-                    else _unavailable(entity.entity_id)
+                    else _initial_snapshots(entity.entity_id)
                     if stage == "fetch"
                     else {}
                 ),

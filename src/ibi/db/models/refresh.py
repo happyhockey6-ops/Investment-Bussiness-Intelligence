@@ -34,6 +34,8 @@ class RefreshRunRecord(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(16))
     trigger: Mapped[str] = mapped_column(String(16))
+    companies_planned: Mapped[int]
+    companies_interrupted: Mapped[int] = mapped_column(server_default=text("0"))
     companies_total: Mapped[int] = mapped_column(server_default=text("0"))
     companies_changed: Mapped[int] = mapped_column(server_default=text("0"))
     companies_unchanged: Mapped[int] = mapped_column(server_default=text("0"))
@@ -42,16 +44,35 @@ class RefreshRunRecord(Base):
     abort_reason: Mapped[str | None] = mapped_column(String(64))
 
 
-_DISPOSITIONS = ("archived", "unchanged", "baseline_unusable", "unavailable", "not_fetched")
+_DISPOSITIONS = (
+    "archived",
+    "unchanged",
+    "baseline_unusable",
+    "unavailable",
+    "not_fetched",
+    "fetched",
+    "fetch_failed",
+)
 
 
 class RefreshItemRecord(Base):
     __tablename__ = "refresh_items"
     __table_args__ = (
-        choices("status", "changed", "unchanged", "failed"),
+        choices("status", "changed", "unchanged", "failed", "running", "interrupted"),
+        CheckConstraint(
+            "(status = 'running') = (finished_at IS NULL)", name="ck_refresh_item_completion"
+        ),
         choices("submissions_disposition", *_DISPOSITIONS),
         choices("companyfacts_disposition", *_DISPOSITIONS),
-        choices("metrics_status", "built", "skipped_unchanged", "failed", "not_requested"),
+        choices(
+            "metrics_status",
+            "built",
+            "skipped_unchanged",
+            "failed",
+            "not_requested",
+            "pending",
+            "interrupted",
+        ),
         UniqueConstraint("run_id", "cik"),
     )
 
@@ -79,8 +100,8 @@ class RefreshItemRecord(Base):
     facts_written: Mapped[int]
     metrics_status: Mapped[str] = mapped_column(String(20))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    duration_ms: Mapped[int]
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[int | None]
 
 
 class RefreshMetricCheckRecord(Base):

@@ -25,6 +25,10 @@ def upgrade() -> None:
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("status", sa.String(length=16), nullable=False),
         sa.Column("trigger", sa.String(length=16), nullable=False),
+        sa.Column("companies_planned", sa.Integer(), nullable=False),
+        sa.Column(
+            "companies_interrupted", sa.Integer(), server_default=sa.text("0"), nullable=False
+        ),
         sa.Column("companies_total", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("companies_changed", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("companies_unchanged", sa.Integer(), server_default=sa.text("0"), nullable=False),
@@ -57,19 +61,25 @@ def upgrade() -> None:
         sa.Column("facts_written", sa.Integer(), nullable=False),
         sa.Column("metrics_status", sa.String(length=20), nullable=False),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("duration_ms", sa.Integer(), nullable=False),
+        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("duration_ms", sa.Integer(), nullable=True),
         sa.CheckConstraint(
             "companyfacts_disposition IN ('archived', 'unchanged', "
-            "'baseline_unusable', 'unavailable', 'not_fetched')"
+            "'baseline_unusable', 'unavailable', 'not_fetched', 'fetched', 'fetch_failed')"
         ),
         sa.CheckConstraint(
-            "metrics_status IN ('built', 'skipped_unchanged', 'failed', 'not_requested')"
+            "metrics_status IN ('built', 'skipped_unchanged', 'failed', "
+            "'not_requested', 'pending', 'interrupted')"
         ),
-        sa.CheckConstraint("status IN ('changed', 'unchanged', 'failed')"),
+        sa.CheckConstraint(
+            "status IN ('changed', 'unchanged', 'failed', 'running', 'interrupted')"
+        ),
+        sa.CheckConstraint(
+            "(status = 'running') = (finished_at IS NULL)", name="ck_refresh_item_completion"
+        ),
         sa.CheckConstraint(
             "submissions_disposition IN ('archived', 'unchanged', "
-            "'baseline_unusable', 'unavailable', 'not_fetched')"
+            "'baseline_unusable', 'unavailable', 'not_fetched', 'fetched', 'fetch_failed')"
         ),
         sa.ForeignKeyConstraint(
             ["companyfacts_source_document_id"],

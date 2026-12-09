@@ -20,13 +20,45 @@ SELECT * FROM refresh_items WHERE run_id = 123 ORDER BY cik;
 
 Exit 0 means success, 1 means partial or failed, and 2 means invalid usage
 or an unresolved company. Exit 75 means normal maintenance-lock contention
-and should never trigger a failure alert. An interrupted run left in
-`running` becomes `abandoned` the next time a refresh takes the lock.
+and should never trigger a failure alert.
 
 Production SEC operations must use the maintenance lock. Avoid
 `--entrypoint` overrides, `docker compose exec`, and host virtual environments
 for SEC operations. The request pacer is process-local. Three simultaneous
 processes can collectively exceed five requests per second.
+
+## Audit lifecycle and interruptions
+
+Each company has a committed running item before its first SEC request.
+Ingestion commits the financial rows, endpoint evidence and write counts in
+the same transaction as the item's transition to changed or unchanged.
+At that point metrics are pending and the item timestamp records financial
+completion. The metric phase finalizes status, completion time and duration.
+
+SIGTERM and Python interruptions finalize the run as failed with reason
+`interrupted` before propagating the interruption. If a process stops before
+it can record that outcome, the next refresh reconciles stale runs under the
+maintenance lock. Running items become interrupted. Pending metric phases
+become interrupted while preserving committed financial evidence. The run
+becomes abandoned, and company counts are recomputed from committed items.
+Compare the recorded total with `companies_planned` to find work that never
+started. HTTP attempt counts after a hard stop include the attempts durably
+recorded as of the last completed item.
+
+Endpoint dispositions distinguish `not_fetched` (no request),
+`fetch_failed` (HTTP or transport failure), `unavailable` (SEC 404), and
+`fetched` (received and hashed without archiving). Archival records
+`archived` or `baseline_unusable` if the previous baseline could not be
+reused. `unchanged` retains the existing committed source document ID.
+An archive can survive a rolled-back transaction. Its digest remains in
+the audit item, and its uncommitted document ID is cleared.
+
+To reconstruct a changed item's writes, match
+`financial_data.source_document_id` to `companyfacts_source_document_id` and
+`filings.source_document_id` to `submissions_source_document_id`. Use the
+match for endpoints archived by that item. An unchanged endpoint references
+prior evidence and contributes zero new writes. The item's facts and filings
+counts record the writes that committed in its financial transaction.
 
 ## Example systemd configuration
 

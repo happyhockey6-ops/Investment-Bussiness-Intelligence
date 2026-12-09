@@ -49,10 +49,15 @@ class SecEdgarConnector(SourceConnector):
         ):
             url = url_template.format(cik=cik_param)
             retrieved_at = datetime.now(UTC)
-            if observe is not None:
-                observe(label, url, None)
-            result = self._client.get_bytes(url)
+            try:
+                result = self._client.get_bytes(url)
+            except BaseException:
+                if observe is not None:
+                    observe(label, url, "fetch_failed")
+                raise
             if isinstance(result, Unknown):
+                if observe is not None:
+                    observe(label, url, "unavailable")
                 logger.info(
                     f"sec_edgar {label} unavailable for entity",
                     extra=log_context(
@@ -64,7 +69,7 @@ class SecEdgarConnector(SourceConnector):
                 continue
             digest = sha256_hex(result)
             if observe is not None:
-                observe(label, url, digest, len(result))
+                observe(label, url, "fetched", digest, len(result))
             records.append(
                 RawRecord(
                     entity_id=entity_id,

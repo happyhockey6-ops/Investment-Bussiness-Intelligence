@@ -3,13 +3,15 @@
 import argparse
 import json
 import math
+import signal
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from threading import current_thread, main_thread
 from time import monotonic
 from unicodedata import category
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select
 
 from ibi.config import get_settings
 from ibi.core.maintenance import maintenance
@@ -43,6 +45,7 @@ _SUMMARIES = {
     "baseline_unsafe": "SEC archive destination is unsafe",
     "metrics": "Metric generation failed",
     "internal": "Refresh operation failed",
+    "interrupted": "Refresh was interrupted",
     _ABORT_RATE: "Company deferred by SEC circuit breaker",
     _ABORT_RUNTIME: "Company deferred by refresh runtime budget",
 }
@@ -72,49 +75,210 @@ def _category(result):
     return _ERRORS.get(result.error_type, "internal")
 
 
-def _record(settings, run_id, company, result, reason, start, duration_ms, attempts):
-    status = "failed"
-    if reason is None:
-        changed = any(
-            snap.disposition in {"archived", "baseline_unusable"}
-            for snap in result.snapshots.values()
+class RefreshInterrupted(BaseException):
+    """SIGTERM interrupted the refresh."""
+
+
+@contextmanager
+def _termination_handler():
+    if current_thread() is not main_thread():
+        yield
+        return
+
+    def terminate(signum, frame):
+        raise RefreshInterrupted("SEC refresh interrupted by SIGTERM")
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _copy_snapshots(item, snapshots, *, rolled_back=False):
+    for label in ("submissions", "companyfacts"):
+        snap = snapshots.get(label)
+        setattr(item, f"{label}_disposition", snap.disposition if snap else "not_fetched")
+        setattr(item, f"{label}_sha256", snap.sha256 if snap else None)
+        document_id = (
+            snap.source_document_id
+            if snap and (not rolled_back or snap.disposition == "unchanged")
+            else None
         )
-        status = "changed" if changed else "unchanged"
-    metrics = {"failed": "failed", "success": "skipped_unchanged"}.get(
+        setattr(item, f"{label}_source_document_id", document_id)
+
+
+def _start_item(session, run_id, company):
+    session.add(
+        RefreshItemRecord(
+            run_id=run_id,
+            cik=company.cik,
+            entity_id=company.entity_id,
+            ticker=company.ticker,
+            status="running",
+            metrics_status="pending",
+            started_at=datetime.now(UTC),
+            submissions_disposition="not_fetched",
+            companyfacts_disposition="not_fetched",
+            filings_written=0,
+            facts_written=0,
+        )
+    )
+
+
+def _find_item(session, run_id, cik):
+    return session.scalar(
+        select(RefreshItemRecord).where(
+            RefreshItemRecord.run_id == run_id, RefreshItemRecord.cik == cik
+        )
+    )
+
+
+def _stage_item(session, run_id, cik, result):
+    item = _find_item(session, run_id, cik)
+    changed = any(
+        snap.disposition in {"archived", "baseline_unusable"} for snap in result.snapshots.values()
+    )
+    item.status = "changed" if changed else "unchanged"
+    item.metrics_status = "pending"
+    # The CHECK requires a timestamp as soon as financial staging completes.
+    # Finalization replaces it with the completion time of the metric phase.
+    item.finished_at = datetime.now(UTC)
+    _copy_snapshots(item, result.snapshots)
+    item.filings_written = result.filings_written
+    item.facts_written = result.facts_written
+
+
+def _finalize_item(session, run_id, company, result, reason, duration_ms, attempts):
+    item = _find_item(session, run_id, company.cik)
+    if reason is not None:
+        if item.status == "running":
+            _copy_snapshots(item, result.snapshots, rolled_back=True)
+        item.status = "failed"
+        item.failure_stage = result.failure_stage
+        item.error_category = reason
+        item.error_type = _safe(result.error_type, 100) if result.error_type else None
+        item.error_summary = _safe(_SUMMARIES[reason], 300)
+    item.metrics_status = {"failed": "failed", "success": "skipped_unchanged"}.get(
         result.metrics_status, "not_requested"
     )
     if result.metric_builds:
-        metrics = "built"
-    item = RefreshItemRecord(
-        run_id=run_id,
-        cik=company.cik,
-        entity_id=company.entity_id,
-        ticker=company.ticker,
-        status=status,
-        failure_stage=result.failure_stage,
-        error_category=reason,
-        error_type=_safe(result.error_type, 100) if result.error_type else None,
-        error_summary=_safe(_SUMMARIES[reason], 300) if reason else None,
-        filings_written=result.filings_written,
-        facts_written=result.facts_written,
-        metrics_status=metrics,
-        started_at=start,
-        finished_at=datetime.now(UTC),
-        duration_ms=duration_ms,
+        item.metrics_status = "built"
+    item.finished_at = datetime.now(UTC)
+    item.duration_ms = duration_ms
+    session.get(RefreshRunRecord, run_id).http_attempts = attempts
+    return item.status
+
+
+def _interrupt_item(item, now, snapshots=None):
+    running = item.status == "running"
+    if running:
+        if snapshots is not None:
+            _copy_snapshots(item, snapshots, rolled_back=True)
+        item.status = "interrupted"
+        item.error_category = "interrupted"
+        item.error_summary = _SUMMARIES["interrupted"]
+    if item.metrics_status == "pending":
+        item.metrics_status = "interrupted"
+    if running or item.metrics_status == "interrupted":
+        item.finished_at = now
+        started = item.started_at
+        if started.tzinfo is None:  # SQLite stores the UTC timestamp without an offset.
+            started = started.replace(tzinfo=UTC)
+        item.duration_ms = max(0, int((now - started).total_seconds() * 1000))
+
+
+def _count_items(session, run):
+    item = RefreshItemRecord
+    counts = dict(
+        session.execute(
+            select(item.status, func.count()).where(item.run_id == run.id).group_by(item.status)
+        ).all()
     )
-    for label in ("submissions", "companyfacts"):
-        snap = result.snapshots.get(label)
-        setattr(item, f"{label}_disposition", snap.disposition if snap else "not_fetched")
-        setattr(item, f"{label}_sha256", snap.sha256 if snap else None)
-        setattr(item, f"{label}_source_document_id", snap.source_document_id if snap else None)
-    with session_scope(settings) as session:
-        session.add(item)
-        run = session.get(RefreshRunRecord, run_id)
-        run.companies_total += 1
-        counter = f"companies_{status}"
-        setattr(run, counter, getattr(run, counter) + 1)
-        run.http_attempts = attempts
-    _log("item", run_id=run_id, cik=company.cik, status=status, error_category=reason)
+    for status in ("changed", "unchanged", "failed", "interrupted"):
+        setattr(run, f"companies_{status}", counts.get(status, 0))
+    run.companies_total = sum(counts.values())
+
+
+def _reconcile(session, now):
+    item = RefreshItemRecord
+    for run in session.scalars(
+        select(RefreshRunRecord).where(RefreshRunRecord.status == "running")
+    ):
+        unfinished = session.scalars(
+            select(item).where(
+                item.run_id == run.id,
+                or_(item.status == "running", item.metrics_status == "pending"),
+            )
+        )
+        for row in unfinished:
+            _interrupt_item(row, now)
+        _count_items(session, run)
+        run.status = "abandoned"
+        run.finished_at = now
+        run.abort_reason = "interrupted"
+
+
+def refresh_run_complete(session, run_id: int) -> bool:
+    """Report whether a run can be presented as a complete refresh history."""
+    run, item = RefreshRunRecord, RefreshItemRecord
+    item_count = select(func.count()).where(item.run_id == run_id).scalar_subquery()
+    unfinished = (
+        select(item.id)
+        .where(
+            item.run_id == run_id,
+            or_(
+                item.status.in_(("running", "interrupted")),
+                item.metrics_status.in_(("pending", "interrupted")),
+            ),
+        )
+        .exists()
+    )
+    return (
+        session.scalar(
+            select(run.id).where(
+                run.id == run_id,
+                run.status.in_(("succeeded", "partial")),
+                run.companies_total == run.companies_planned,
+                run.companies_total == item_count,
+                run.abort_reason.is_(None),
+                ~unfinished,
+            )
+        )
+        is not None
+    )
+
+
+def _finish_run(session, run, abort, attempts, *, failed=False):
+    _count_items(session, run)
+    successful = run.companies_changed + run.companies_unchanged
+    if failed:
+        run.status = "failed"
+    elif (
+        abort is None
+        and run.companies_total == run.companies_planned
+        and successful == run.companies_planned
+    ):
+        run.status = "succeeded"
+    else:
+        run.status = "partial" if successful else "failed"
+    run.finished_at = datetime.now(UTC)
+    run.abort_reason = abort
+    run.http_attempts = attempts
+    return {
+        key: getattr(run, key)
+        for key in (
+            "status",
+            "abort_reason",
+            "companies_planned",
+            "companies_total",
+            "companies_changed",
+            "companies_unchanged",
+            "companies_failed",
+            "companies_interrupted",
+            "http_attempts",
+        )
+    }
 
 
 def _log(kind, **values):
@@ -122,100 +286,105 @@ def _log(kind, **values):
 
 
 def _run(settings, companies, args, clock):
-    with session_scope(settings) as session:
-        now = datetime.now(UTC)
-        session.execute(
-            update(RefreshRunRecord)
-            .where(RefreshRunRecord.status == "running")
-            .values(status="abandoned", finished_at=now)
-        )
-        run = RefreshRunRecord(started_at=now, status="running", trigger=args.trigger)
-        session.add(run)
-        session.flush()
-        run_id = run.id
-
+    run_id = None
     client = None
+    company = None
+    snapshots = {}
     abort = None
     consecutive = 0
-    orchestrator_failed = False
     try:
+        with session_scope(settings) as session:
+            now = datetime.now(UTC)
+            _reconcile(session, now)
+            run = RefreshRunRecord(
+                started_at=now,
+                status="running",
+                trigger=args.trigger,
+                companies_planned=len(companies),
+            )
+            session.add(run)
+            session.flush()
+            run_id = run.id
+
         deadline = clock() + args.max_runtime
         if companies:
             client = SecHttpClient(SecHttpClientConfig(settings.require_sec_user_agent()))
         for company in companies:
-            started = datetime.now(UTC)
+            snapshots = {}
             tick = clock()
+            with session_scope(settings) as session:
+                _start_item(session, run_id, company)
             if abort is None and tick >= deadline:
                 abort = _ABORT_RUNTIME
-            fatal = None
-            snapshots = {}
             if abort:
                 result = IngestResult(company.entity_id)
                 reason = abort
             else:
-                try:
-                    result = run_ingestion(
-                        settings,
-                        companies=[company],
-                        client=client,
-                        skip_unchanged=True,
-                        build_metrics=True,
-                        snapshot_outcomes=snapshots,
-                    ).results[0]
-                except (MemoryError, InterruptedError) as error:
-                    fatal = error
-                    result = IngestResult(
-                        company.entity_id, error_type=type(error).__name__, snapshots=snapshots
-                    )
-                    reason = "internal"
-                else:
-                    reason = _category(result) if result.status == "failed" else None
-                    exhausted = result.retry_exhausted and reason in _TRANSIENT
-                    consecutive = consecutive + 1 if exhausted else 0
-                    if consecutive >= 3 or (reason and (result.max_retry_after or 0) >= 60):
-                        abort = _ABORT_RATE
-            _record(
-                settings,
-                run_id,
-                company,
-                result,
-                reason,
-                started,
-                int((clock() - tick) * 1000),
-                client.http_attempts,
-            )
-            if fatal is not None:
-                raise fatal
-    except (MemoryError, InterruptedError):
-        orchestrator_failed = True
-        raise
-    except Exception:
-        orchestrator_failed = True
-    finally:
-        with session_scope(settings) as session:
-            run = session.get(RefreshRunRecord, run_id)
-            if orchestrator_failed:
-                run.status = "failed"
-            elif not run.companies_failed:
-                run.status = "succeeded"
-            else:
-                run.status = "partial" if run.companies_failed < run.companies_total else "failed"
-            run.finished_at = datetime.now(UTC)
-            run.abort_reason = abort or ("internal" if orchestrator_failed else None)
-            run.http_attempts = client.http_attempts if client else 0
-            values = {
-                key: getattr(run, key)
-                for key in (
-                    "status",
-                    "abort_reason",
-                    "companies_total",
-                    "companies_changed",
-                    "companies_unchanged",
-                    "companies_failed",
-                    "http_attempts",
+                result = run_ingestion(
+                    settings,
+                    companies=[company],
+                    client=client,
+                    skip_unchanged=True,
+                    build_metrics=True,
+                    snapshot_outcomes=snapshots,
+                    on_staged=lambda session, staged, cik=company.cik: _stage_item(
+                        session, run_id, cik, staged
+                    ),
+                ).results[0]
+                reason = _category(result) if result.status == "failed" else None
+                exhausted = result.retry_exhausted and reason in _TRANSIENT
+                consecutive = consecutive + 1 if exhausted else 0
+                if consecutive >= 3 or (reason and (result.max_retry_after or 0) >= 60):
+                    abort = _ABORT_RATE
+            with session_scope(settings) as session:
+                status = _finalize_item(
+                    session,
+                    run_id,
+                    company,
+                    result,
+                    reason,
+                    int((clock() - tick) * 1000),
+                    client.http_attempts,
                 )
-            }
-        _log("run", run_id=run_id, **values)
+            _log("item", run_id=run_id, cik=company.cik, status=status, error_category=reason)
+        with session_scope(settings) as session:
+            values = _finish_run(
+                session,
+                session.get(RefreshRunRecord, run_id),
+                abort,
+                client.http_attempts if client else 0,
+            )
+    except BaseException as error:
+        interrupted = not isinstance(error, Exception) or isinstance(
+            error, (MemoryError, InterruptedError)
+        )
+        reason = "interrupted" if interrupted else "internal"
+        values = None
+        if run_id is not None:
+            with session_scope(settings) as session:
+                run = session.get(RefreshRunRecord, run_id)
+                if run is not None:
+                    item = _find_item(session, run_id, company.cik) if company else None
+                    if item is not None and item.metrics_status == "pending":
+                        _interrupt_item(item, datetime.now(UTC), snapshots)
+                        _log(
+                            "item",
+                            run_id=run_id,
+                            cik=item.cik,
+                            status=item.status,
+                            error_category=reason,
+                        )
+                    values = _finish_run(
+                        session, run, reason, client.http_attempts if client else 0, failed=True
+                    )
+        if values is not None:
+            _log("run", run_id=run_id, **values)
+        if interrupted:
+            raise
+        logger.error("Could not complete SEC refresh audit")
+        return 1
+
+    _log("run", run_id=run_id, **values)
     return 0 if values["status"] == "succeeded" else 1
 
 
@@ -240,7 +409,7 @@ def main(argv=None, *, clock=monotonic):
                 for company in _companies(session, args.only):
                     print(company.entity_id, json.dumps(company.ticker))
             return 0
-        with ExitStack() as lock:
+        with _termination_handler(), ExitStack() as lock:
             try:
                 lock.enter_context(maintenance(timeout=args.lock_timeout))
             except TimeoutError:

@@ -307,6 +307,42 @@ def _stored_keys(
 # ---------------------------------------------------------------------------
 
 
+def current_generation_metrics(session: Session, entity_id: str, versions: VersionPair) -> set[str]:
+    """Return metrics whose committed generation covers the entity's current inputs."""
+    # An older generation may predate a committed ingest whose separate
+    # build failed. Require coverage of current entity input watermarks.
+    def last_id(model):
+        return (
+            session.scalar(select(func.max(model.id)).where(model.entity_id == entity_id))
+            or 0
+        )
+
+    quarantine = (
+        session.scalar(
+            select(func.max(FactQuarantineRecord.id))
+            .join(
+                FinancialDataPointRecord,
+                FinancialDataPointRecord.id == FactQuarantineRecord.fact_id,
+            )
+            .where(FinancialDataPointRecord.entity_id == entity_id)
+        )
+        or 0
+    )
+    g = MetricGenerationRecord
+    return set(
+        session.scalars(
+            select(g.metric_id).where(
+                g.entity_id == entity_id,
+                g.calculation_version == versions.calculation_version,
+                g.selection_policy_version == versions.selection_policy_version,
+                g.fact_watermark >= last_id(FinancialDataPointRecord),
+                g.filing_watermark >= last_id(FilingRecord),
+                g.quarantine_watermark >= quarantine,
+            )
+        )
+    )
+
+
 def build_generation(
     session: Session,
     entity_id: str,

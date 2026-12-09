@@ -122,7 +122,12 @@ def test_research_phone(origin, theme):
 
         align(first)
         first.tap()
-        panel.locator("dl").first.evaluate("el=>el.scrollIntoView({block:'center'})")
+        period = panel.get_by_text("Fiscal year 2017-10-01 to 2018-09-29", exact=True)
+        amount = panel.get_by_text("265,595,000,000 USD", exact=True).first
+        revenue.evaluate("el => window.scrollBy(0, el.getBoundingClientRect().top - 72)")
+        for field in (period, amount):
+            expect(field).to_be_in_viewport(ratio=1)
+            assert field.bounding_box()["y"] >= page.locator("nav").bounding_box()["height"]
         shot("company-evidence-open")
         first.tap()
         history = revenue.locator(".history")

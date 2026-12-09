@@ -89,7 +89,7 @@ def _company_json(company: Company) -> dict:
 
 
 def create_app(session_factory: SessionFactory | None = None) -> FastAPI:
-    app = FastAPI(title="Trusty", version="0.1.0", docs_url="/api/docs", redoc_url=None)
+    app = FastAPI(title="Trusty", version="0.1.0", docs_url=None, redoc_url=None)
 
     @app.middleware("http")
     async def html_security_headers(request, call_next):

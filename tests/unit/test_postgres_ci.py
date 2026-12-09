@@ -1,8 +1,12 @@
 """Exercise the CI guard in isolated pytest processes, without a database."""
 
+import re
+import shlex
+import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytest_plugins = ["pytester"]
 
@@ -84,3 +88,27 @@ def test_default_run_still_allows_skips(guarded_suite, monkeypatch):
     )
     result = guarded_suite.runpytest_subprocess()
     result.assert_outcomes(skipped=1)
+
+
+def test_ci_pytest_commands_exclude_live_network():
+    root = Path(__file__).resolve().parents[2]
+    config = tomllib.loads((root / "pyproject.toml").read_text())
+    assert shlex.split(config["tool"]["pytest"]["ini_options"]["addopts"]) == [
+        "-m",
+        "not live_network and not browser",
+    ]
+    workflow = yaml.safe_load((root / ".github/workflows/postgresql.yml").read_text())
+    assert "PYTEST_ADDOPTS" not in str(workflow)
+    # A CLI -m replaces the configured marker expression. Check every pytest
+    # command, including future steps, so a new live test stays opt-in.
+    commands = [
+        shlex.split(line)
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+        for line in step.get("run", "").splitlines()
+        if re.search(r"\bpytest\b", line) and not line.lstrip().startswith("#")
+    ]
+    assert commands == [
+        ["python", "-m", "pytest", "--require-postgres", "-ra"],
+        ["python", "-m", "pytest", "tests/browser", "-m", "browser and not live_network", "-ra"],
+    ]

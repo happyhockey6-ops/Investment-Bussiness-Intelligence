@@ -21,6 +21,7 @@ from ibi.research.fundamentals import (
     CellStatus,
     DerivedCell,
     FilingNotice,
+    FiscalYear,
     Fundamentals,
     Source,
     Statement,
@@ -244,6 +245,14 @@ def format_value(value: Decimal, unit: str) -> str:
     return f"{millions:,.0f}" if abs(millions) >= 10 else f"{millions:,.1f}"
 
 
+def _exact_value(value: Decimal) -> str:
+    if value.is_zero():
+        return "0"
+    whole, _, fraction = format(value, ",f").partition(".")
+    fraction = fraction.rstrip("0")
+    return f"{whole}.{fraction}" if fraction else whole
+
+
 def _sec_link(url, label):
     text = escape(label)
     if not url or not url.startswith("https://www.sec.gov/"):
@@ -272,7 +281,7 @@ def _source_details(s: Source, role: str, unit: str) -> str:
             ("Form", escape(s.form_type or "Unknown")),
             ("Filing", _sec_link(s.url, s.accession_number)),
             ("XBRL tag", escape(s.tag)),
-            ("Exact value", f"{s.value} {escape(unit)}"),
+            ("Exact value", f"{_exact_value(s.value)} {escape(unit)}"),
             ("Public since", f"{_utc(s.known_available_at)} · {escape(s.availability_precision)}"),
             ("Fact ID", str(s.fact_id)),
         ],
@@ -305,16 +314,25 @@ def _reason(cell):
     return "".join(f"<p>{escape(text)}</p>" for text in (cell.reason_code, cell.detail) if text)
 
 
+def _period(year: FiscalYear | None, instant: bool = False) -> str:
+    if year is None:
+        return ""
+    text = f"As of {year.end}" if instant else f"Fiscal year {year.start} to {year.end}"
+    return f"<p class=period>{text}</p>"
+
+
 def _value(year, display, status, panel, group):
     name = f" name='{escape(group, quote=True)}'" if group else ""
     return (
-        f"<details{name}><summary class=value><span class=fy>{escape(year)}</span>"
+        f"<details{name}><summary class=value><span class=fy>{year.label if year else ''}</span>"
         f"<span class=number>{display}</span><span class=badge>{status}</span></summary>"
         f"<div class=panel>{panel}</div></details>"
     )
 
 
-def _cell_html(cell: Cell, unit: str, year="", group="") -> str:
+def _cell_html(
+    cell: Cell, unit: str, year: FiscalYear | None = None, group="", *, instant=False
+) -> str:
     entries = []
     seen = set()
     for role, sources in (
@@ -331,7 +349,8 @@ def _cell_html(cell: Cell, unit: str, year="", group="") -> str:
     reason = _reason(cell)
     if cell.status == CellStatus.MISSING and not reason:
         reason = "<p>Not reported in an eligible annual filing</p>"
-    panel = reason + "".join(entries) + "".join(map(_notice_details, cell.notices))
+    panel = reason + _period(year, instant) + "".join(entries)
+    panel += "".join(map(_notice_details, cell.notices))
     display = "—"
     if cell.status in (CellStatus.VALUE, CellStatus.RESTATED) and cell.value is not None:
         display = format_value(cell.value, unit)
@@ -346,9 +365,11 @@ def _cell_html(cell: Cell, unit: str, year="", group="") -> str:
     )
 
 
-def _derived_html(cell: DerivedCell | None, metric: str, cik: int, year="", group="") -> str:
+def _derived_html(
+    cell: DerivedCell | None, metric: str, cik: int, year: FiscalYear | None = None, group=""
+) -> str:
     if cell is None:
-        return _value(year, "—", "Missing", "Not computed", group)
+        return _value(year, "—", "Missing", "Not computed" + _period(year), group)
     display = "—"
     if cell.status == "value" and cell.value is not None:
         display = (
@@ -389,7 +410,7 @@ def _derived_html(cell: DerivedCell | None, metric: str, cik: int, year="", grou
             f"{e.role} / {e.relation}",
             [
                 ("Metric", escape(e.metric_id)),
-                ("Value", str(e.value)),
+                ("Value", _exact_value(e.value)),
                 ("Fact ID", str(e.fact_id)),
                 ("Form", escape(e.form_type or "Unknown")),
                 ("Public since", _utc(e.known_available_at)),
@@ -405,7 +426,11 @@ def _derived_html(cell: DerivedCell | None, metric: str, cik: int, year="", grou
         year,
         display,
         escape(status),
-        _reason(cell) + metadata + inputs + "".join(map(_notice_details, cell.notices)),
+        _reason(cell)
+        + _period(year)
+        + metadata
+        + inputs
+        + "".join(map(_notice_details, cell.notices)),
         group,
     )
 
@@ -476,7 +501,12 @@ def company_page(
             _card(
                 item.label,
                 _UNIT_NOTE[item.unit],
-                [_cell_html(f.rows[item.key][y.end], item.unit, y.label, item.key) for y in years],
+                [
+                    _cell_html(
+                        f.rows[item.key][y.end], item.unit, y, item.key, instant=item.instant
+                    )
+                    for y in years
+                ],
             )
             for item in LINE_ITEMS
             if item.statement == statement
@@ -489,7 +519,7 @@ def company_page(
             label,
             "USD millions" if key == "ibi:free_cash_flow" else "Percent",
             [
-                _derived_html(f.derived.get(key, {}).get(y.end), key, entity.cik, y.label, key)
+                _derived_html(f.derived.get(key, {}).get(y.end), key, entity.cik, y, key)
                 for y in years
             ],
             True,

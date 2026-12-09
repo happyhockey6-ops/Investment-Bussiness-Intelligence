@@ -54,7 +54,7 @@ class Links(HTMLParser):
 
 
 def test_complete_model_and_escaped_evidence():
-    year = FiscalYear(date(2024, 1, 1), date(2024, 12, 31))
+    year = FiscalYear(date(2023, 10, 1), date(2024, 9, 28))
     time = datetime(2025, 1, 3, 7, 5, tzinfo=timezone(timedelta(hours=7)))
     entity = FixedUniverseEntity(42, "CIK0000000042", """A "<script>" & Co""", "FIX")
     original = Source(
@@ -102,7 +102,14 @@ def test_complete_model_and_escaped_evidence():
     ]
     rows = {item.key: {year.end: cells[min(i, 5)]} for i, item in enumerate(LINE_ITEMS)}
     e = EvidenceRef(
-        2981, "operating_cash_flow", "input", "tag<&", "input-42", "10-K", Decimal("123"), time
+        2981,
+        "operating_cash_flow",
+        "input",
+        "tag<&",
+        "input-42",
+        "10-K",
+        Decimal("-1250.0300"),
+        time,
     )
     derived = DerivedCell(
         "value",
@@ -154,7 +161,8 @@ def test_complete_model_and_escaped_evidence():
         "Missing",
         "Value",
         "12.3%",
-        "12345678.000321 USD",
+        "12,345,678.000321 USD",
+        "<dd>-1,250.03</dd>",
         "2025-01-03 00:05:00 UTC",
         "day_conservative",
         "4.02",
@@ -166,6 +174,15 @@ def test_complete_model_and_escaped_evidence():
         "UNCERTAIN",
     ):
         assert fragment in doc
+    assert "<p class=period>As of 2024-09-28</p>" in doc
+    for card in doc.split("<article class=item>")[1:]:
+        card = card.split("</article>")[0]
+        instant = any(card.startswith(f"<h3>{item.label}<") for item in LINE_ITEMS if item.instant)
+        expected = "As of 2024-09-28" if instant else "Fiscal year 2023-10-01 to 2024-09-28"
+        panels = card.split("<div class=panel>")[1:]
+        assert panels
+        for panel in panels:
+            assert f"<p class=period>{expected}</p>" in panel.split("</details>")[0]
     for cell in cells[-2:]:
         summary, panel = render._cell_html(cell, "USD").split("</summary>")
         assert "—" in summary and "Missing" in summary
@@ -174,13 +191,40 @@ def test_complete_model_and_escaped_evidence():
 
 
 @pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("265595000000.0000000000", "265,595,000,000"),
+        ("-1234567.08900", "-1,234,567.089"),
+        ("0.0000000000", "0"),
+        ("-0E-10", "0"),
+        ("3.21E-12", "0.00000000000321"),
+        ("1E+10", "10,000,000,000"),
+        ("123456789012345678901.000000001234500", "123,456,789,012,345,678,901.0000000012345"),
+    ],
+)
+def test_exact_evidence_values(raw, expected):
+    assert render._exact_value(Decimal(raw)) == expected
+
+
+@pytest.mark.parametrize(
     "path,expected",
-    [("/", 200), ("/companies/made-up", 404), ("/api/companies", 200), ("/healthz", 200)],
+    [
+        ("/", 200),
+        ("/companies/made-up", 404),
+        ("/api/companies", 200),
+        ("/healthz", 200),
+        ("/api/docs", 404),
+        ("/openapi.json", 200),
+    ],
 )
 def test_headers_only_on_html(engine, path, expected):
     client = TestClient(create_app(sessionmaker(bind=engine)))
     response = client.get(path)
     assert response.status_code == expected
+    if path in {"/api/docs", "/openapi.json"}:
+        assert response.headers["content-type"] == "application/json"
+        if path == "/openapi.json":
+            assert "/api/companies" in response.json()["paths"]
     headers = {
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
         "img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",

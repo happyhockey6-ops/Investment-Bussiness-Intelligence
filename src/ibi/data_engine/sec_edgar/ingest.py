@@ -25,7 +25,7 @@ from decimal import Decimal, DecimalException
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import func, insert, select
+from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 
 from ibi.config import Settings, get_settings
@@ -50,10 +50,8 @@ from ibi.db.base import get_session_factory, session_scope
 from ibi.db.locks import acquire_entity_write_lock
 from ibi.db.models import (
     EntityRecord,
-    FactQuarantineRecord,
     FilingRecord,
     FinancialDataPointRecord,
-    MetricGenerationRecord,
     SourceDocumentRecord,
 )
 from ibi.logging import get_logger, log_context
@@ -589,46 +587,16 @@ def _build_metrics(entity_id: str, settings: Settings, *, reuse=False) -> dict[s
     # One separate transaction for the company's two builds. Return outcomes
     # only after COMMIT, so a failed second build cannot advertise the first.
     with session_scope(settings) as session:
+        versions = results_store.VersionPair("1", "1")
         metrics = ("ibi:gross_margin", "ibi:free_cash_flow")
         if reuse:
             acquire_entity_write_lock(session, entity_id)
 
-            # An older generation may predate a committed ingest whose separate
-            # build failed. Require coverage of current entity input watermarks.
-            def last_id(model):
-                return (
-                    session.scalar(select(func.max(model.id)).where(model.entity_id == entity_id))
-                    or 0
-                )
-
-            quarantine = (
-                session.scalar(
-                    select(func.max(FactQuarantineRecord.id))
-                    .join(
-                        FinancialDataPointRecord,
-                        FinancialDataPointRecord.id == FactQuarantineRecord.fact_id,
-                    )
-                    .where(FinancialDataPointRecord.entity_id == entity_id)
-                )
-                or 0
-            )
-            g = MetricGenerationRecord
-            present = set(
-                session.scalars(
-                    select(g.metric_id).where(
-                        g.entity_id == entity_id,
-                        g.calculation_version == "1",
-                        g.selection_policy_version == "1",
-                        g.fact_watermark >= last_id(FinancialDataPointRecord),
-                        g.filing_watermark >= last_id(FilingRecord),
-                        g.quarantine_watermark >= quarantine,
-                    )
-                )
-            )
+            present = results_store.current_generation_metrics(session, entity_id, versions)
             metrics = tuple(m for m in metrics if m not in present)
         outcomes = {
             metric: results_store.build_generation(
-                session, entity_id, metric, results_store.VersionPair("1", "1")
+                session, entity_id, metric, versions
             )
             for metric in metrics
         }

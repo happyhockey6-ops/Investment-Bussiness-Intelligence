@@ -25,15 +25,16 @@ from decimal import Decimal, DecimalException
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from ibi.config import Settings, get_settings
 from ibi.core.errors import ProviderError, ValidationError
 from ibi.core.types import ConflictingEvidence, Unknown
 from ibi.data_engine.interfaces import RawRecord
+from ibi.data_engine.sec_edgar.baseline import verified_bytes
 from ibi.data_engine.sec_edgar.client import SecHttpClient, SecHttpClientConfig
-from ibi.data_engine.sec_edgar.connector import SecEdgarConnector
+from ibi.data_engine.sec_edgar.connector import COMPANYFACTS_URL, SUBMISSIONS_URL, SecEdgarConnector
 from ibi.data_engine.sec_edgar.fixed_universe import FIXED_UNIVERSE, FixedUniverseEntity
 from ibi.data_engine.sec_edgar.mapping import (
     FormTypeMismatchError,
@@ -47,7 +48,14 @@ from ibi.data_engine.sec_edgar.source_bytes import (
 )
 from ibi.db.base import get_session_factory, session_scope
 from ibi.db.locks import acquire_entity_write_lock
-from ibi.db.models import EntityRecord, FilingRecord, FinancialDataPointRecord, SourceDocumentRecord
+from ibi.db.models import (
+    EntityRecord,
+    FactQuarantineRecord,
+    FilingRecord,
+    FinancialDataPointRecord,
+    MetricGenerationRecord,
+    SourceDocumentRecord,
+)
 from ibi.logging import get_logger, log_context
 
 logger = get_logger(__name__)
@@ -112,6 +120,25 @@ class DuplicateFactConflict(ValidationError):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class SnapshotOutcome:
+    disposition: Literal["archived", "unchanged", "baseline_unusable", "unavailable"]
+    url: str | None
+    sha256: str | None = None
+    byte_length: int | None = None
+    source_document_id: int | None = None
+
+
+def _unavailable(entity_id):
+    return {
+        label: SnapshotOutcome("unavailable", template.format(cik=entity_id))
+        for label, template in (
+            ("submissions", SUBMISSIONS_URL),
+            ("companyfacts", COMPANYFACTS_URL),
+        )
+    }
+
+
 @dataclass(slots=True)
 class IngestResult:
     entity_id: str | None
@@ -132,6 +159,7 @@ class IngestResult:
     ingestion_committed: bool = False
     metrics_status: Literal["not_requested", "not_attempted", "success", "failed"] = "not_requested"
     metric_builds: dict[str, BuildOutcome] = field(default_factory=dict)
+    snapshots: dict[str, SnapshotOutcome] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -389,6 +417,7 @@ def ingest_entity(
     snapshot_refs: list[str] | None = None,
     raw_records: Sequence[RawRecord] | None = None,
     source_notes: str | None = None,
+    skip_unchanged: bool = False,
 ) -> IngestResult:
     """Stage one company in the caller's transaction; never commit here.
 
@@ -409,17 +438,56 @@ def ingest_entity(
     acquire_entity_write_lock(session, entity.entity_id)
     _ensure_entity(session, entity)
 
+    result.snapshots = _unavailable(entity.entity_id)
+    reused = {}
     bodies: dict[str, dict] = {}
     for raw in raw_records:
         try:
             label = raw.payload["kind"]
             raw_bytes = raw.payload["raw_bytes"]
-            if label not in ("submissions", "companyfacts") or label in bodies:
+            if label not in ("submissions", "companyfacts") or label in bodies or label in reused:
                 raise ValueError(f"unexpected or repeated snapshot kind: {label!r}")
             if not isinstance(raw_bytes, bytes):
                 raise TypeError("raw_bytes must be the exact response bytes")
         except (KeyError, TypeError, ValueError) as e:
             raise MalformedSecPayloadError(f"{entity.entity_id}: malformed SEC record: {e}") from e
+        url = raw.provenance.source_url
+        disposition = "archived"
+        if skip_unchanged:
+            if not url:
+                raise MalformedSecPayloadError(f"{label}: missing provenance URL")
+            if Path(entity.entity_id).name != entity.entity_id or entity.entity_id in (
+                "",
+                ".",
+                "..",
+            ):
+                raise MalformedSecPayloadError("Unsafe SEC entity directory")
+            baseline = session.scalar(
+                select(SourceDocumentRecord)
+                .where(
+                    SourceDocumentRecord.source_url == url,
+                    SourceDocumentRecord.content_sha256.is_not(None),
+                )
+                .order_by(SourceDocumentRecord.id.desc())
+                .limit(1)
+            )
+            if baseline is not None:
+                previous = verified_bytes(data_dir, baseline)
+                if previous is None:
+                    disposition = "baseline_unusable"
+                elif previous == raw_bytes:
+                    if raw.payload.get("sha256") not in (None, baseline.content_sha256):
+                        raise MalformedSecPayloadError(f"{label}: connector digest mismatch")
+                    reused[label] = previous if label == "submissions" else None
+                    result.snapshots[label] = SnapshotOutcome(
+                        "unchanged", url, baseline.content_sha256, len(previous), baseline.id
+                    )
+                    continue
+            # The legacy writer assumes trusted archive directories. Never fall
+            # back through a symlink in the destination hierarchy.
+            parent = data_dir / "sec_edgar"
+            if any(p.is_symlink() for p in (data_dir, parent, parent / entity.entity_id)):
+                raise RawSnapshotWriteError("Unsafe SEC archive directory")
         # Archive first: a response that later fails to decode is still evidence.
         archived = _archive_raw_snapshot(
             data_dir,
@@ -442,6 +510,9 @@ def ingest_entity(
         )
         session.add(doc)
         session.flush()
+        result.snapshots[label] = SnapshotOutcome(
+            disposition, url, archived.sha256, archived.byte_length, doc.id
+        )
         result.source_documents_written += 1
         bodies[label] = {
             "body": _decode_body(entity.entity_id, label, raw_bytes),
@@ -488,6 +559,12 @@ def ingest_entity(
         _insert_batches(session, FilingRecord, pending_filings)
 
     if "companyfacts" in bodies:
+        if "submissions" in reused:
+            verified = _decode_body(entity.entity_id, "submissions", reused["submissions"])
+            filing_lookup = {
+                f.accession_number: f
+                for f in _parse_rows(entity.entity_id, "submissions", verified)
+            }
         fact_rows = _parse_rows(
             entity.entity_id,
             "companyfacts",
@@ -506,17 +583,54 @@ def ingest_entity(
     return result
 
 
-def _build_metrics(entity_id: str, settings: Settings) -> dict[str, BuildOutcome]:
+def _build_metrics(entity_id: str, settings: Settings, *, reuse=False) -> dict[str, BuildOutcome]:
     from ibi.financial_engine import results_store
 
     # One separate transaction for the company's two builds. Return outcomes
     # only after COMMIT, so a failed second build cannot advertise the first.
     with session_scope(settings) as session:
+        metrics = ("ibi:gross_margin", "ibi:free_cash_flow")
+        if reuse:
+            acquire_entity_write_lock(session, entity_id)
+
+            # An older generation may predate a committed ingest whose separate
+            # build failed. Require coverage of current entity input watermarks.
+            def last_id(model):
+                return (
+                    session.scalar(select(func.max(model.id)).where(model.entity_id == entity_id))
+                    or 0
+                )
+
+            quarantine = (
+                session.scalar(
+                    select(func.max(FactQuarantineRecord.id))
+                    .join(
+                        FinancialDataPointRecord,
+                        FinancialDataPointRecord.id == FactQuarantineRecord.fact_id,
+                    )
+                    .where(FinancialDataPointRecord.entity_id == entity_id)
+                )
+                or 0
+            )
+            g = MetricGenerationRecord
+            present = set(
+                session.scalars(
+                    select(g.metric_id).where(
+                        g.entity_id == entity_id,
+                        g.calculation_version == "1",
+                        g.selection_policy_version == "1",
+                        g.fact_watermark >= last_id(FinancialDataPointRecord),
+                        g.filing_watermark >= last_id(FilingRecord),
+                        g.quarantine_watermark >= quarantine,
+                    )
+                )
+            )
+            metrics = tuple(m for m in metrics if m not in present)
         outcomes = {
             metric: results_store.build_generation(
                 session, entity_id, metric, results_store.VersionPair("1", "1")
             )
-            for metric in ("ibi:gross_margin", "ibi:free_cash_flow")
+            for metric in metrics
         }
     return outcomes
 
@@ -527,6 +641,8 @@ def run_ingestion(
     *,
     tickers: Sequence[str] | None = None,
     build_metrics: bool = False,
+    client: SecHttpClient | None = None,
+    skip_unchanged: bool = False,
 ) -> IngestSummary:
     """Ingest explicit companies/tickers or, by default, FIXED_UNIVERSE.
 
@@ -539,7 +655,8 @@ def run_ingestion(
     if companies is not None and tickers is not None:
         raise ValueError("Supply companies or tickers, not both")
     settings = settings or get_settings()
-    client = SecHttpClient(SecHttpClientConfig(user_agent=settings.require_sec_user_agent()))
+    if client is None:
+        client = SecHttpClient(SecHttpClientConfig(user_agent=settings.require_sec_user_agent()))
     connector = SecEdgarConnector(client)
     data_dir = Path(settings.raw_data_dir)
 
@@ -594,6 +711,7 @@ def run_ingestion(
                     connector,
                     entity,
                     data_dir,
+                    skip_unchanged=skip_unchanged,
                     snapshot_refs=snapshot_refs,
                     raw_records=raw_records,
                     source_notes=(
@@ -635,6 +753,7 @@ def run_ingestion(
                 failure_stage=stage,
                 error=message,
                 raw_snapshot_refs=snapshot_refs,
+                snapshots=_unavailable(entity.entity_id) if stage == "fetch" else {},
                 conflict=e.conflict if isinstance(e, DuplicateFactConflict) else None,
             )
         result.ticker = query if query is not None else entity.ticker
@@ -645,7 +764,12 @@ def run_ingestion(
             result.metrics_status = "not_attempted"
             if result.ingestion_committed:
                 try:
-                    result.metric_builds = _build_metrics(entity.entity_id, settings)
+                    result.metric_builds = _build_metrics(
+                        entity.entity_id,
+                        settings,
+                        reuse=skip_unchanged
+                        and not (result.facts_written or result.filings_written),
+                    )
                     result.metrics_status = "success"
                 except (MemoryError, InterruptedError):
                     raise

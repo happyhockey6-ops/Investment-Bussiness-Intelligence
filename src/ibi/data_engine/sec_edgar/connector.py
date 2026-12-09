@@ -39,7 +39,7 @@ class SecEdgarConnector(SourceConnector):
     def source_name(self) -> str:
         return "sec_edgar"
 
-    def fetch(self, entity_id: str) -> list[RawRecord]:
+    def fetch(self, entity_id: str, *, observe=None) -> list[RawRecord]:
         cik_param = _cik_param(entity_id)
         records: list[RawRecord] = []
 
@@ -49,6 +49,8 @@ class SecEdgarConnector(SourceConnector):
         ):
             url = url_template.format(cik=cik_param)
             retrieved_at = datetime.now(UTC)
+            if observe is not None:
+                observe(label, url, None)
             result = self._client.get_bytes(url)
             if isinstance(result, Unknown):
                 logger.info(
@@ -60,12 +62,17 @@ class SecEdgarConnector(SourceConnector):
                     ),
                 )
                 continue
+            digest = sha256_hex(result)
+            if observe is not None:
+                observe(label, url, digest, len(result))
             records.append(
                 RawRecord(
                     entity_id=entity_id,
                     payload={
-                        "kind": label, "url": url,
-                        "raw_bytes": result, "sha256": sha256_hex(result),
+                        "kind": label,
+                        "url": url,
+                        "raw_bytes": result,
+                        "sha256": digest,
                     },
                     provenance=Provenance(
                         source="SEC EDGAR",

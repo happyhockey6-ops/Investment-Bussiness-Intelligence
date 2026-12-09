@@ -20,7 +20,7 @@ from ibi.db.models import TrackedCompanyRecord
 MAX_ACTIVE_TRACKED = 50
 
 
-def _remove(session: Session, query: str) -> str:
+def _tracked_matches(session: Session, query: str) -> list[TrackedCompanyRecord]:
     cik = re.fullmatch(r"(?:CIK)?([0-9]{1,10})", query.strip(), re.IGNORECASE)
     if cik:
         row = session.get(TrackedCompanyRecord, int(cik[1]))
@@ -33,6 +33,10 @@ def _remove(session: Session, query: str) -> str:
             if _ticker_key(row.ticker) == key
         ]
 
+    return matches
+
+
+def _active_match(matches, query):
     if not matches:
         raise ValueError(f"{query!r} is not tracked")
     active = [row for row in matches if row.active]
@@ -41,11 +45,24 @@ def _remove(session: Session, query: str) -> str:
         raise ValueError(
             f"Ambiguous tracked ticker {query!r}. Specify an exact CIK ({candidates})."
         )
-    if not active:
+    return active[0] if active else None
+
+
+def resolve_tracked(session: Session, query: str) -> TrackedCompanyRecord:
+    """Resolve an exact stored identifier to one active tracked company."""
+    row = _active_match(_tracked_matches(session, query), query)
+    if row is None:
+        raise ValueError(f"{query!r} is not actively tracked")
+    return row
+
+
+def _remove(session: Session, query: str) -> str:
+    matches = _tracked_matches(session, query)
+    row = _active_match(matches, query)
+    if row is None:
         companies = ", ".join(sorted(f"{row.ticker} ({row.entity_id})" for row in matches))
         return f"Already untracked: {companies}"
 
-    (row,) = active
     row.active = False
     row.updated_at = row.deactivated_at = datetime.now(UTC)
     return f"Deactivated {row.ticker} ({row.entity_id})"

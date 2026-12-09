@@ -19,6 +19,7 @@ from ibi.db.models.metric_result import (
 from ibi.db.models.observation import ObservationRecord
 from ibi.db.models.prediction import OutcomeRecord, PredictionRecord
 from ibi.db.models.provider import ProviderCallRecord
+from ibi.db.models.refresh import RefreshItemRecord, RefreshMetricCheckRecord, RefreshRunRecord
 from ibi.db.models.research import ResearchRecord
 from ibi.db.models.security_listing import SecurityListingRecord
 from ibi.db.models.source import SourceDocumentRecord
@@ -45,6 +46,9 @@ __all__ = [
     "OutcomeRecord",
     "PredictionRecord",
     "ProviderCallRecord",
+    "RefreshItemRecord",
+    "RefreshMetricCheckRecord",
+    "RefreshRunRecord",
     "ResearchRecord",
     "SecurityListingRecord",
     "SourceDocumentRecord",

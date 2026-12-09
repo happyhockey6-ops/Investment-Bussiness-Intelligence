@@ -19,7 +19,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal, DecimalException
 from pathlib import Path
@@ -33,7 +33,11 @@ from ibi.core.errors import ProviderError, ValidationError
 from ibi.core.types import ConflictingEvidence, Unknown
 from ibi.data_engine.interfaces import RawRecord
 from ibi.data_engine.sec_edgar.baseline import verified_bytes
-from ibi.data_engine.sec_edgar.client import SecHttpClient, SecHttpClientConfig
+from ibi.data_engine.sec_edgar.client import (
+    SecHttpClient,
+    SecHttpClientConfig,
+    SecRetryExhaustedError,
+)
 from ibi.data_engine.sec_edgar.connector import COMPANYFACTS_URL, SUBMISSIONS_URL, SecEdgarConnector
 from ibi.data_engine.sec_edgar.fixed_universe import FIXED_UNIVERSE, FixedUniverseEntity
 from ibi.data_engine.sec_edgar.mapping import (
@@ -79,6 +83,10 @@ class MalformedSecPayloadError(ValidationError):
 
 class RawSnapshotWriteError(ProviderError):
     """A source snapshot could not be written; no DB references may commit."""
+
+
+class UnsafeArchiveError(RawSnapshotWriteError):
+    """The archive destination is unsafe."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +166,9 @@ class IngestResult:
     metrics_status: Literal["not_requested", "not_attempted", "success", "failed"] = "not_requested"
     metric_builds: dict[str, BuildOutcome] = field(default_factory=dict)
     snapshots: dict[str, SnapshotOutcome] = field(default_factory=dict)
+    retry_exhausted: bool = False
+    last_http_status: int | None = None
+    max_retry_after: float | None = None
 
 
 @dataclass(slots=True)
@@ -299,10 +310,14 @@ def _ensure_entity(session: Session, entity: FixedUniverseEntity) -> None:
         session.flush()
 
 
-def _fetch_records(connector: SecEdgarConnector, entity_id: str) -> list[RawRecord]:
+def _fetch_records(
+    connector: SecEdgarConnector, entity_id: str, *, observe=None
+) -> list[RawRecord]:
     """Fully fetch both responses before opening the company's write session."""
     try:
-        records = list(connector.fetch(entity_id))
+        records = list(
+            connector.fetch(entity_id, observe=observe) if observe else connector.fetch(entity_id)
+        )
     except (json.JSONDecodeError, UnicodeDecodeError, SourceDecodeError) as error:
         raise MalformedSecPayloadError(f"{entity_id}: invalid SEC JSON: {error}") from error
     if not records:
@@ -413,6 +428,7 @@ def ingest_entity(
     data_dir: Path,
     *,
     snapshot_refs: list[str] | None = None,
+    snapshot_outcomes: dict[str, SnapshotOutcome] | None = None,
     raw_records: Sequence[RawRecord] | None = None,
     source_notes: str | None = None,
     skip_unchanged: bool = False,
@@ -436,7 +452,9 @@ def ingest_entity(
     acquire_entity_write_lock(session, entity.entity_id)
     _ensure_entity(session, entity)
 
-    result.snapshots = _unavailable(entity.entity_id)
+    result.snapshots = (
+        snapshot_outcomes if snapshot_outcomes is not None else _unavailable(entity.entity_id)
+    )
     reused = {}
     bodies: dict[str, dict] = {}
     for raw in raw_records:
@@ -485,7 +503,7 @@ def ingest_entity(
             # back through a symlink in the destination hierarchy.
             parent = data_dir / "sec_edgar"
             if any(p.is_symlink() for p in (data_dir, parent, parent / entity.entity_id)):
-                raise RawSnapshotWriteError("Unsafe SEC archive directory")
+                raise UnsafeArchiveError("Unsafe SEC archive directory")
         # Archive first: a response that later fails to decode is still evidence.
         archived = _archive_raw_snapshot(
             data_dir,
@@ -496,6 +514,9 @@ def ingest_entity(
             expected_sha256=raw.payload.get("sha256"),
         )
         result.raw_snapshot_refs.append(archived.content_ref)
+        result.snapshots[label] = SnapshotOutcome(
+            disposition, url, archived.sha256, archived.byte_length
+        )
         doc = SourceDocumentRecord(
             source=raw.provenance.source,
             source_tier=raw.provenance.source_tier.value,
@@ -595,9 +616,7 @@ def _build_metrics(entity_id: str, settings: Settings, *, reuse=False) -> dict[s
             present = results_store.current_generation_metrics(session, entity_id, versions)
             metrics = tuple(m for m in metrics if m not in present)
         outcomes = {
-            metric: results_store.build_generation(
-                session, entity_id, metric, versions
-            )
+            metric: results_store.build_generation(session, entity_id, metric, versions)
             for metric in metrics
         }
     return outcomes
@@ -611,6 +630,7 @@ def run_ingestion(
     build_metrics: bool = False,
     client: SecHttpClient | None = None,
     skip_unchanged: bool = False,
+    snapshot_outcomes: dict[str, SnapshotOutcome] | None = None,
 ) -> IngestSummary:
     """Ingest explicit companies/tickers or, by default, FIXED_UNIVERSE.
 
@@ -636,6 +656,12 @@ def run_ingestion(
     )
     for entity, query in requests:
         snapshot_refs: list[str] = []
+        if snapshot_outcomes is not None:
+            snapshot_outcomes.clear()
+
+        def observe(label, url, digest, length=None):
+            snapshot_outcomes[label] = SnapshotOutcome("unavailable", url, digest, length)
+
         resolution = None
         stage = "resolution" if query is not None else "fetch"
         try:
@@ -671,7 +697,11 @@ def run_ingestion(
                     ticker=resolution.ticker,
                 )
             stage = "fetch"
-            raw_records = _fetch_records(connector, entity.entity_id)
+            raw_records = _fetch_records(
+                connector,
+                entity.entity_id,
+                observe=observe if snapshot_outcomes is not None else None,
+            )
             stage = "ingestion"
             with session_scope(settings) as session:
                 result = ingest_entity(
@@ -681,6 +711,7 @@ def run_ingestion(
                     data_dir,
                     skip_unchanged=skip_unchanged,
                     snapshot_refs=snapshot_refs,
+                    snapshot_outcomes=snapshot_outcomes,
                     raw_records=raw_records,
                     source_notes=(
                         json.dumps(
@@ -697,23 +728,29 @@ def run_ingestion(
                     ),
                 )
             result.ingestion_committed = True
-        except (MemoryError, InterruptedError):
-            raise
         except Exception as e:
-            # This is the batch boundary, outside session_scope: failed writes
-            # have rolled back before recording an outcome or starting a new session.
+            if snapshot_outcomes is not None:
+                for label, snapshot in snapshot_outcomes.items():
+                    if snapshot.disposition != "unchanged":
+                        snapshot_outcomes[label] = replace(snapshot, source_document_id=None)
+            if isinstance(e, (MemoryError, InterruptedError)):
+                raise
+            # The refresh audit records controlled summaries. Legacy callers
+            # retain their existing diagnostics.
             message = str(e) or type(e).__name__
-            logger.warning(
-                "sec_edgar ingestion failed (%s): %s",
-                type(e).__name__,
-                message,
-                extra=log_context(
-                    operation="data_engine.sec_edgar.ingest",
-                    provider="sec_edgar",
-                    entity_id=entity.entity_id if entity is not None else None,
-                ),
-                exc_info=True,
-            )
+            if snapshot_outcomes is None:
+                logger.warning(
+                    "sec_edgar ingestion failed (%s): %s",
+                    type(e).__name__,
+                    message,
+                    extra=log_context(
+                        operation="data_engine.sec_edgar.ingest",
+                        provider="sec_edgar",
+                        entity_id=entity.entity_id if entity is not None else None,
+                    ),
+                    exc_info=True,
+                )
+            retry = e if isinstance(e, SecRetryExhaustedError) else None
             result = IngestResult(
                 entity_id=entity.entity_id if entity is not None else None,
                 status="failed",
@@ -721,7 +758,16 @@ def run_ingestion(
                 failure_stage=stage,
                 error=message,
                 raw_snapshot_refs=snapshot_refs,
-                snapshots=_unavailable(entity.entity_id) if stage == "fetch" else {},
+                snapshots=(
+                    snapshot_outcomes
+                    if snapshot_outcomes is not None
+                    else _unavailable(entity.entity_id)
+                    if stage == "fetch"
+                    else {}
+                ),
+                retry_exhausted=retry is not None,
+                last_http_status=retry.last_status if retry else None,
+                max_retry_after=retry.max_retry_after if retry else None,
                 conflict=e.conflict if isinstance(e, DuplicateFactConflict) else None,
             )
         result.ticker = query if query is not None else entity.ticker
@@ -747,6 +793,8 @@ def run_ingestion(
                     result.metrics_status = "failed"
                     result.error_type = type(error).__name__
                     result.error = str(error) or type(error).__name__
+        if snapshot_outcomes is not None:
+            result.snapshots = dict(snapshot_outcomes)
         summary.results.append(result)
     return summary
 

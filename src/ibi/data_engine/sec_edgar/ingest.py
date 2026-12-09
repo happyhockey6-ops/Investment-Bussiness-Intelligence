@@ -153,6 +153,16 @@ def _initial_snapshots(entity_id, disposition="unavailable"):
     }
 
 
+@dataclass(frozen=True, slots=True)
+class MetricCheck:
+    outcome: Literal["created", "unchanged", "skipped_verified"]
+    generation_id: int | None
+    fact_watermark: int
+    filing_watermark: int
+    quarantine_watermark: int
+    policy_manifest_hash: str
+
+
 @dataclass(slots=True)
 class IngestResult:
     entity_id: str | None
@@ -177,6 +187,7 @@ class IngestResult:
     retry_exhausted: bool = False
     last_http_status: int | None = None
     max_retry_after: float | None = None
+    metric_checks: dict[str, MetricCheck] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -610,23 +621,59 @@ def ingest_entity(
     return result
 
 
-def _build_metrics(entity_id: str, settings: Settings, *, reuse=False) -> dict[str, BuildOutcome]:
+_METRICS = ("ibi:gross_margin", "ibi:free_cash_flow")
+
+
+def _build_metrics(
+    entity_id: str,
+    settings: Settings,
+    *,
+    reuse: bool = False,
+    verified: Callable[[Session, str], set[str]] | None = None,
+    checks: dict[str, MetricCheck] | None = None,
+    on_metrics: Callable[[Session, dict[str, MetricCheck]], None] | None = None,
+) -> dict[str, BuildOutcome]:
     from ibi.financial_engine import results_store
 
-    # One separate transaction for the company's two builds. Return outcomes
-    # only after COMMIT, so a failed second build cannot advertise the first.
+    audit = checks is not None or on_metrics is not None
+
+    # Both builds and their input observations belong to one transaction.
     with session_scope(settings) as session:
         versions = results_store.VersionPair("1", "1")
-        metrics = ("ibi:gross_margin", "ibi:free_cash_flow")
-        if reuse:
+        if reuse or audit:
             acquire_entity_write_lock(session, entity_id)
-
-            present = results_store.current_generation_metrics(session, entity_id, versions)
-            metrics = tuple(m for m in metrics if m not in present)
+        manifests = (
+            {m: results_store.policy_manifest_hash(m, versions) for m in _METRICS}
+            if audit or verified is not None
+            else None
+        )
+        present = set()
+        if reuse:
+            present = results_store.current_generation_metrics(
+                session, entity_id, versions, manifests=manifests
+            )
+            if verified is not None:
+                present |= verified(session, entity_id)
         outcomes = {
             metric: results_store.build_generation(session, entity_id, metric, versions)
-            for metric in metrics
+            for metric in _METRICS
+            if metric not in present
         }
+        if audit:
+            watermarks = results_store.entity_input_watermarks(session, entity_id)
+            observed = {
+                metric: MetricCheck(
+                    outcomes[metric].status if metric in outcomes else "skipped_verified",
+                    outcomes[metric].generation_id if metric in outcomes else None,
+                    *watermarks,
+                    manifests[metric],
+                )
+                for metric in _METRICS
+            }
+            if on_metrics is not None:
+                on_metrics(session, observed)
+    if checks is not None:
+        checks.update(observed)
     return outcomes
 
 
@@ -640,6 +687,8 @@ def run_ingestion(
     skip_unchanged: bool = False,
     snapshot_outcomes: dict[str, SnapshotOutcome] | None = None,
     on_staged: Callable[[Session, IngestResult], None] | None = None,
+    metric_verifier: Callable[[Session, str], set[str]] | None = None,
+    on_metrics: Callable[[Session, dict[str, MetricCheck]], None] | None = None,
 ) -> IngestSummary:
     """Ingest explicit companies/tickers or, by default, FIXED_UNIVERSE.
 
@@ -647,7 +696,8 @@ def run_ingestion(
     builds. Resolver failures, fetch failures, writes and commits are isolated
     per request. Both fetches finish before the company's write session/lock.
     on_staged runs inside each company transaction before commit.
-    Metric builds commit separately; a build failure retains committed facts.
+    Metric builds commit separately with the optional on_metrics callback.
+    A build or callback failure retains committed facts.
     Interruptions/cancellation propagate. No name-search fallback is allowed.
     """
     if companies is not None and tickers is not None:
@@ -795,6 +845,11 @@ def run_ingestion(
                     result.metric_builds = _build_metrics(
                         entity.entity_id,
                         settings,
+                        verified=metric_verifier,
+                        checks=result.metric_checks
+                        if metric_verifier is not None or on_metrics is not None
+                        else None,
+                        on_metrics=on_metrics,
                         reuse=skip_unchanged
                         and not (result.facts_written or result.filings_written),
                     )

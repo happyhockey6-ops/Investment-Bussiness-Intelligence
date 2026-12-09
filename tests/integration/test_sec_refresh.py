@@ -20,6 +20,7 @@ from ibi.db.models import (
     FilingRecord,
     FinancialDataPointRecord,
     RefreshItemRecord,
+    RefreshMetricCheckRecord,
     RefreshRunRecord,
     SourceDocumentRecord,
 )
@@ -406,3 +407,91 @@ def test_completeness_fails_closed_for_unfinished_metrics(engine, harness):
         session.get(RefreshItemRecord, item.id).metrics_status = "built"
         session.get(RefreshRunRecord, run.id).companies_planned += 1
     assert not complete(engine, run.id)
+
+
+def metric_checks(engine, item):
+    return [r for r in all_rows(engine, RefreshMetricCheckRecord) if r.item_id == item.id]
+
+
+def test_metric_watermarks_verify_new_irrelevant_input(engine, harness, monkeypatch):
+    from ibi.financial_engine import results_store
+
+    assert harness.add(1) == 0
+    assert harness.run() == 0
+    _, (first,) = audit(engine)
+    assert {check.outcome for check in metric_checks(engine, first)} == {"created"}
+    assert SECRET not in str(all_rows(engine, RefreshMetricCheckRecord))
+    with Session(engine) as session, session.begin():
+        fact = session.query(FinancialDataPointRecord).first()
+        fields = {
+            c.name: getattr(fact, c.name)
+            for c in FinancialDataPointRecord.__table__.columns
+            if c.name not in {"id", "metric_id"}
+        }
+        session.add(FinancialDataPointRecord(metric_id="us-gaap:UnrelatedFixture", **fields))
+
+    assert harness.run() == 0
+    _, (second,) = audit(engine)
+    checks = metric_checks(engine, second)
+    assert len(checks) == 2
+    assert {c.outcome for c in checks} == {"unchanged"}
+    assert min(c.fact_watermark for c in checks) > max(
+        c.fact_watermark for c in metric_checks(engine, first)
+    )
+
+    def forbidden(*args):
+        pytest.fail("already verified inputs triggered a generation build")
+
+    monkeypatch.setattr(results_store, "build_generation", forbidden)
+    assert harness.run() == 0
+    _, (third,) = audit(engine)
+    checks = metric_checks(engine, third)
+    assert len(checks) == 2
+    assert {c.outcome for c in checks} == {"skipped_verified"}
+    assert third.metrics_status == "skipped_unchanged"
+
+
+def test_manifest_change_prevents_both_skip_paths(engine, harness, monkeypatch):
+    from ibi.financial_engine import results_store
+    from ibi.financial_engine.policy import SelectionPolicy
+
+    assert harness.add(1) == 0
+    assert harness.run() == 0
+    calls = []
+    original = results_store.build_generation
+
+    def observe(*args):
+        calls.append(args[2])
+        return original(*args)
+
+    monkeypatch.setattr(results_store, "build_generation", observe)
+    monkeypatch.setattr(SelectionPolicy, "manifest_hash", lambda self: "a" * 64)
+    assert harness.run() == 1
+    _, (item,) = audit(engine)
+    assert calls
+    assert item.metrics_status == "failed" and item.error_type == "PolicyManifestMismatchError"
+    assert metric_checks(engine, item) == []
+
+
+def test_failed_metric_transaction_retries_even_when_sec_is_unchanged(engine, harness, monkeypatch):
+    from ibi.financial_engine import results_store
+
+    assert harness.add(1) == 0
+    original = results_store.build_generation
+
+    def fail_second(*args):
+        if args[2] == "ibi:free_cash_flow":
+            raise RuntimeError(SECRET)
+        return original(*args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(results_store, "build_generation", fail_second)
+        assert harness.run() == 1
+    _, (failed,) = audit(engine)
+    assert failed.error_category == "metrics" and failed.facts_written > 0
+    assert metric_checks(engine, failed) == [] and SECRET not in str(failed)
+
+    assert harness.run() == 0
+    _, (retried,) = audit(engine)
+    assert retried.status == "unchanged" and retried.metrics_status == "built"
+    assert {c.outcome for c in metric_checks(engine, retried)} == {"created"}

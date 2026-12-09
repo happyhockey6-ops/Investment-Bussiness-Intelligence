@@ -308,3 +308,29 @@ Invoke it by full path when the CLI isn't on `PATH`, e.g.:
 for it if scripting this: `Get-ChildItem "$env:LOCALAPPDATA\GitHubDesktop" -Filter git.exe -Recurse`).
 No system-wide `PATH`/config changes were made to enable this — it was used
 strictly by full path, for read-only inspection.
+
+## Tracked companies
+
+After the tracked-company migration is applied and a local SEC listings snapshot
+exists, use the tools profile to manage membership.
+
+```bash
+docker compose run --rm universe add AAPL --note "Long-term research"
+docker compose run --rm universe remove CIK0000320193
+docker compose run --rm universe list --all
+```
+
+For a local installation, the equivalent command is `python -m ibi.universe`.
+Add and remove use the shared `/var/lock/trusty` directory. A busy lock returns
+75 immediately. An invalid or ambiguous identifier or a full active list returns
+2. Addition and reactivation resolve identifiers against the newest local SEC
+listings snapshot. Removal uses the stored CIK or ticker, even if the company
+has disappeared from the SEC directory or its ticker has been reassigned.
+If several active records match a ticker, remove by exact stored CIK.
+Listing defaults to active companies and runs without the lock.
+
+The limit is 50 active companies. Removing a company retains its membership
+record and evidence. Reactivation keeps the original added timestamp and
+refreshes the SEC listing reference. The universe records membership for later
+refresh orchestration. Existing ingestion and Telegram entry points continue
+to use their own inputs.

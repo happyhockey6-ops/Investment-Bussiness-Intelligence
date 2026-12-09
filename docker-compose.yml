@@ -118,6 +118,13 @@ services:
     <<: *writer
     entrypoint: [flock, --exclusive, /var/lock/trusty, python, -m, ibi.data_engine.sec_edgar.ingest]
     command: []
+  universe:
+    <<: *runtime
+    profiles: [tools]
+    entrypoint: [python, -m, ibi.universe]
+    command: [list]
+    volumes:
+      - maintenance:/var/lock/trusty:ro
   backup:
     <<: *recovery
     environment:

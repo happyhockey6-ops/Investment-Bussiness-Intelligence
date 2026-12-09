@@ -24,6 +24,7 @@ from ibi.db.models.security_listing import SecurityListingRecord
 from ibi.db.models.source import SourceDocumentRecord
 from ibi.db.models.telegram import TelegramDelivery, TelegramRun
 from ibi.db.models.thesis import ScenarioRecord, ThesisRecord
+from ibi.db.models.tracked_company import TrackedCompanyRecord
 
 __all__ = [
     "AlertRecord",
@@ -51,4 +52,5 @@ __all__ = [
     "TelegramDelivery",
     "TelegramRun",
     "ThesisRecord",
+    "TrackedCompanyRecord",
 ]

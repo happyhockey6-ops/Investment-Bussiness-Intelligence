@@ -437,6 +437,10 @@ def test_migration_round_trip_and_downgrade_drops_only_new_table(database):
     telegram_tables = {"telegram_runs", "telegram_deliveries"}
     head_tables = set(inspect(engine).get_table_names())
     assert telegram_tables <= head_tables
+    command.downgrade(config, "a19e4f683b21")
+    audit_tables = {"refresh_runs", "refresh_items", "refresh_metric_checks"}
+    assert set(inspect(engine).get_table_names()) == head_tables - audit_tables
+    head_tables -= audit_tables
     command.downgrade(config, "b4f765e69102")
     assert set(inspect(engine).get_table_names()) == head_tables - {"tracked_companies"}
     command.downgrade(config, "d6f8a1b2c390")

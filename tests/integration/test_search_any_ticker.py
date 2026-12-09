@@ -33,7 +33,7 @@ def forbid_sec_and_ingestion(monkeypatch):
         pytest.fail("routes must never construct an SEC client, fetch or ingest")
 
     monkeypatch.setattr(SecHttpClient, "__init__", forbidden)
-    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", forbidden)
     monkeypatch.setattr(ingest, "run_ingestion", forbidden)
     monkeypatch.setattr(listings, "fetch_listings", forbidden)
 

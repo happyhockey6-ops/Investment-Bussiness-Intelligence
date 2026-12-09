@@ -8,14 +8,13 @@ minimal (see pyproject.toml).
 Every request carries the configured `User-Agent` (required by SEC's fair
 -access policy — see SECURITY.md) and a bounded timeout, retries transient
 failures with backoff, and never retries a non-429 4xx (a bad CIK won't fix
-itself). Rate limiting is a fixed delay between requests — Phase 1's fixed
-2-entity universe needs at most a handful of requests per run, far under
-SEC's ~10 req/s ceiling, so a conservative fixed delay is simpler and safer
-than a token-bucket implementation this scale doesn't need.
+itself). The shared pacer covers individual HTTP exchanges across clients,
+including redirects and retries.
 """
 
 from __future__ import annotations
 
+import re
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +22,7 @@ from dataclasses import dataclass
 
 from ibi.core.errors import ProviderError
 from ibi.core.types import Unknown
+from ibi.data_engine.sec_edgar import pacing
 from ibi.data_engine.sec_edgar.source_bytes import decode_sec_json
 from ibi.logging import get_logger, log_context
 
@@ -31,6 +31,36 @@ logger = get_logger(__name__)
 _DEFAULT_TIMEOUT_SECONDS = 10
 _DEFAULT_MAX_ATTEMPTS = 3
 _DEFAULT_MIN_REQUEST_INTERVAL_SECONDS = 0.5  # far under SEC's ~10 req/s ceiling
+
+
+def _retry_after(headers) -> float | None:
+    # SEC delay-seconds. Accept fractional seconds too; dates and malformed
+    # values use the usual exponential backoff.
+    value = headers.get("Retry-After", "").strip() if headers else ""
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+        return min(60.0, float(value))
+    return None
+
+
+def _retryable(status: int) -> bool:
+    return status == 429 or 500 <= status < 600
+
+
+class _PacedHTTPHandler(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
+    def __init__(self, interval):
+        super().__init__()
+        self._local = pacing.RequestPacer(interval)
+
+    def do_open(self, http_class, req, **kwargs):
+        # urllib dispatches each redirect through do_open again. Leave its
+        # redirect policy, proxy handling and TLS verification in place.
+        with self._local.attempt(), pacing.DEFAULT_PACER.attempt():
+            response = super().do_open(http_class, req, **kwargs)
+            if _retryable(response.status):
+                delay = _retry_after(response.headers)
+                if delay is not None:
+                    pacing.DEFAULT_PACER.defer(delay)
+            return response
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,15 +78,9 @@ class SecHttpClient:
         if not config.user_agent:
             raise ProviderError("SecHttpClient requires a non-empty user_agent.")
         self._config = config
-        self._last_request_at: float | None = None
-
-    def _throttle(self) -> None:
-        if self._last_request_at is None:
-            return
-        elapsed = time.monotonic() - self._last_request_at
-        remaining = self._config.min_request_interval_seconds - elapsed
-        if remaining > 0:
-            time.sleep(remaining)
+        self._opener = urllib.request.build_opener(
+            _PacedHTTPHandler(config.min_request_interval_seconds)
+        )
 
     def get_json(self, url: str) -> object | Unknown:
         """Decimal-safe parsed body (see `source_bytes.decode_sec_json`), or
@@ -77,10 +101,8 @@ class SecHttpClient:
 
         last_error: Exception | None = None
         for attempt in range(1, self._config.max_attempts + 1):
-            self._throttle()
-            self._last_request_at = time.monotonic()
             try:
-                with urllib.request.urlopen(request, timeout=self._config.timeout_seconds) as resp:
+                with self._opener.open(request, timeout=self._config.timeout_seconds) as resp:
                     body = resp.read()
                 logger.info(
                     "sec_edgar http request succeeded",
@@ -90,9 +112,10 @@ class SecHttpClient:
                 )
                 return bytes(body)
             except urllib.error.HTTPError as e:
+                e.close()
                 if e.code == 404:
                     return Unknown(reason=f"SEC returned 404 for {url}")
-                if e.code == 429 or e.code >= 500:
+                if _retryable(e.code):
                     last_error = e
                     logger.warning(
                         "sec_edgar http request retrying",
@@ -100,7 +123,8 @@ class SecHttpClient:
                             operation="data_engine.sec_edgar.http_get", provider="sec_edgar"
                         ),
                     )
-                    time.sleep(2**attempt)
+                    if attempt < self._config.max_attempts and _retry_after(e.headers) is None:
+                        time.sleep(2**attempt)
                     continue
                 raise ProviderError(f"SEC EDGAR request failed ({e.code}) for {url}: {e}") from e
             except (urllib.error.URLError, TimeoutError) as e:
@@ -111,7 +135,8 @@ class SecHttpClient:
                         operation="data_engine.sec_edgar.http_get", provider="sec_edgar"
                     ),
                 )
-                time.sleep(2**attempt)
+                if attempt < self._config.max_attempts:
+                    time.sleep(2**attempt)
                 continue
 
         raise ProviderError(

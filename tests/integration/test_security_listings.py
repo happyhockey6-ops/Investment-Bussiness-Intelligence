@@ -54,7 +54,7 @@ def database(request, monkeypatch, tmp_path):
         def forbidden(*args, **kwargs):
             pytest.fail("listing integration tests must not use the network")
 
-        monkeypatch.setattr("urllib.request.urlopen", forbidden)
+        monkeypatch.setattr("urllib.request.OpenerDirector.open", forbidden)
         yield engine, config, tmp_path / "raw"
     finally:
         if engine is not None:

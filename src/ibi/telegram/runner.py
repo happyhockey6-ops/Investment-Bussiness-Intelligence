@@ -1,14 +1,11 @@
 """Run a watchlist refresh, then deliver and record independently for each recipient."""
 
-import fcntl
 import hmac
-import os
-import time
-from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from sqlalchemy import select, text
 
+from ibi.core.maintenance import maintenance
 from ibi.data_engine.sec_edgar.ingest import run_ingestion
 from ibi.db.base import get_session_factory
 from ibi.db.models import TelegramDelivery, TelegramRun
@@ -17,25 +14,6 @@ from ibi.telegram.digest import digest, resolve_watchlist
 from ibi.telegram.sender import Sender, SendError
 
 log = get_logger(__name__)
-
-
-@contextmanager
-def maintenance(path="/var/lock/trusty", timeout=1800):
-    deadline = time.monotonic() + timeout
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError("Maintenance lock busy") from None
-                time.sleep(min(1, left))
-        yield
-    finally:
-        os.close(fd)
 
 
 def recipients(settings):

@@ -21,7 +21,7 @@ def no_network(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("listing tests must never make HTTP requests")
 
-    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", forbidden)
 
 
 def test_twenty_real_rows_and_pure_parsing():

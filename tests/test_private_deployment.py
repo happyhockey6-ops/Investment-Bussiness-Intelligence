@@ -28,7 +28,16 @@ def test_compose_privacy_and_persistence():
         assert "network_mode" not in service
         if name != "app":
             assert not service.get("ports")
-        if name == "telegram":
+        assert ("IBI_SEC_USER_AGENT" in service["environment"]) == (
+            name in {"ingest", "listings", "telegram"}
+        )
+        if name == "universe":
+            assert service["profiles"] == ["tools"]
+            assert service["entrypoint"] == ["python", "-m", "ibi.universe"]
+            assert service["command"] == ["list"]
+            assert service["volumes"] == ["maintenance:/var/lock/trusty:ro"]
+            assert "expose" not in service
+        elif name == "telegram":
             assert service["profiles"] == ["telegram"]
             assert service["entrypoint"] == ["python", "-m", "ibi.telegram", "serve"]
             assert "expose" not in service

@@ -1,7 +1,7 @@
 """End-to-end SEC EDGAR ingestion tests against real, trimmed fixture data
 and a temporary SQLite database. No network access — a `FakeConnector`
 returns fixture bytes exactly as `SecEdgarConnector.fetch` would, except one
-test that monkeypatches `urllib.request.urlopen` to exercise the real HTTP
+test that monkeypatches `urllib.request.OpenerDirector.open` to exercise the real HTTP
 client/connector code paths (still without real network access) for the
 partial-failure-isolation behavior of `run_ingestion` itself.
 """
@@ -240,7 +240,7 @@ def test_run_ingestion_isolates_entity_failures(monkeypatch, tmp_path):
     aapl_submissions = _load("aapl_submissions.json")
     aapl_companyfacts = _load("aapl_companyfacts.json")
 
-    def fake_urlopen(request, timeout=None):
+    def fake_open(self, request, timeout=None):
         url = request.full_url
         if "0000789019" in url:  # MSFT: simulate a hard network failure
             raise urllib.error.URLError("simulated network failure")
@@ -261,7 +261,7 @@ def test_run_ingestion_isolates_entity_failures(monkeypatch, tmp_path):
 
         return _Resp()
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
 
     from ibi.data_engine.sec_edgar.ingest import run_ingestion
 

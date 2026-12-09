@@ -42,7 +42,7 @@ def no_external_http(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("on-demand tests must never make HTTP requests")
 
-    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", forbidden)
 
 
 def install_listings(batch):

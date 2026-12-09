@@ -647,6 +647,9 @@ def _build_metrics(
             if audit or verified is not None
             else None
         )
+        # Certify only inputs visible before eligibility checks and builds.
+        # A later read could include a quarantine the decision never examined.
+        watermarks = results_store.entity_input_watermarks(session, entity_id) if audit else None
         present = set()
         if reuse:
             present = results_store.current_generation_metrics(
@@ -660,7 +663,6 @@ def _build_metrics(
             if metric not in present
         }
         if audit:
-            watermarks = results_store.entity_input_watermarks(session, entity_id)
             observed = {
                 metric: MetricCheck(
                     outcomes[metric].status if metric in outcomes else "skipped_verified",

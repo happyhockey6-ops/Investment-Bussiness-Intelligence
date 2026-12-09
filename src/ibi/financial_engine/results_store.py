@@ -531,8 +531,10 @@ def quarantined_fact_ids():
 def quarantine_fact(session: Session, fact_id: int, reason: str) -> int:
     if not reason.strip():
         raise ValueError("a quarantine reason is required")
-    if session.get(FinancialDataPointRecord, fact_id) is None:
+    fact = session.get(FinancialDataPointRecord, fact_id)
+    if fact is None:
         raise LookupError(f"financial_data.id={fact_id} does not exist")
+    acquire_entity_write_lock(session, fact.entity_id)
     record = FactQuarantineRecord(fact_id=fact_id, reason=reason)
     session.add(record)
     session.flush()

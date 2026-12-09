@@ -59,7 +59,7 @@ jobs:
             --deselect=tests/integration/test_phase2b_full_data_live.py
         run: python -m pytest --require-postgres -m "not browser" -ra
       - name: Install pinned browser test dependency
-        run: python -m pip install playwright==1.56.0
+        run: python -m pip install playwright==1.65.3
       - name: Install Chromium
         run: python -m playwright install --with-deps chromium
       - name: Mobile fixture browser tests

@@ -47,11 +47,11 @@ def test_latest_snapshot_exact_resolution_and_lifecycle(database, engine, capsys
     )
     assert universe.main(["add", "old"]) == 2
     assert "newest SEC snapshot" in capsys.readouterr().err
-    assert universe.main(["remove", "AMB"]) == 2
+    assert universe.main(["add", "AMB"]) == 2
     assert "CIK0000000002" in capsys.readouterr().err
     assert universe.main(["add", "CIK1", "--note", "ignored"]) == 0
     assert tracked(engine) == [first]
-    assert universe.main(["remove", "new"]) == 0
+    assert universe.main(["remove", "old"]) == 0
     (removed,) = tracked(engine)
     assert not removed.active and removed.deactivated_at == removed.updated_at
     capsys.readouterr()
@@ -111,3 +111,79 @@ def test_migration_round_trip_preserves_listing_evidence(database, engine):
     assert tracked(engine) == []
     assert all_rows(engine, SourceDocumentRecord) == docs
     command.check(config)
+
+
+@pytest.fixture
+def remove_only(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("removal consulted the SEC listings resolver")
+
+    monkeypatch.setattr(universe, "resolve_ticker", forbidden)
+
+
+@pytest.mark.parametrize("identifier", ["7", "cIk0000000007", "  brk-b "])
+def test_remove_disappeared_company(database, engine, capsys, request, identifier):
+    refresh(database, payload([[7, "Original", "BRK.B", "NYSE"]]))
+    assert universe.main(["add", "7", "--note", "preserve me"]) == 0
+    (before,) = tracked(engine)
+    refresh(database, payload([[9, "Other", "OTHER", "NYSE"]]), step=1)
+    request.getfixturevalue("remove_only")
+
+    capsys.readouterr()
+    assert universe.main(["remove", identifier]) == 0
+    assert "Deactivated BRK.B (CIK0000000007)" in capsys.readouterr().out
+    (after,) = tracked(engine)
+    assert not after.active and after.deactivated_at == after.updated_at
+    for field in ("cik", "entity_id", "ticker", "name", "source_document_id", "note", "added_at"):
+        assert getattr(after, field) == getattr(before, field)
+    assert universe.main(["remove", identifier]) == 0
+    assert "Already untracked: BRK.B (CIK0000000007)" in capsys.readouterr().out
+    assert tracked(engine) == [after]
+
+
+def test_remove_reassigned_ticker(database, engine, capsys, request):
+    refresh(database, payload([[7, "Original", "SAME", "NYSE"]]))
+    assert universe.main(["add", "SAME"]) == 0
+    refresh(database, payload([[9, "New issuer", "SAME", "NYSE"]]), step=1)
+    request.getfixturevalue("remove_only")
+    capsys.readouterr()
+    assert universe.main(["remove", "SAME"]) == 0
+    assert "Deactivated SAME (CIK0000000007)" in capsys.readouterr().out
+    (row,) = tracked(engine)
+    assert row.cik == 7 and not row.active
+
+
+def test_remove_ambiguous_active_stored_ticker(database, engine, capsys, request):
+    refresh(database, payload([[7, "First", "BRK.B", "NYSE"], [9, "Second", "BRK-B", "NYSE"]]))
+    assert universe.main(["add", "7"]) == 0
+    assert universe.main(["add", "9"]) == 0
+    request.getfixturevalue("remove_only")
+    before = tracked(engine)
+    assert universe.main(["remove", "brk-b"]) == 2
+    error = capsys.readouterr().err
+    assert "CIK0000000007" in error and "CIK0000000009" in error
+    assert tracked(engine) == before
+    assert universe.main(["remove", "7"]) == 0
+    assert universe.main(["remove", "brk.b"]) == 0
+    assert not any(row.active for row in tracked(engine))
+
+
+def test_remove_never_tracked(engine, capsys, remove_only):
+    for query in ("7", "CIK0000000007", "BRK.B"):
+        assert universe.main(["remove", query]) == 2
+        assert "not tracked" in capsys.readouterr().err
+    assert tracked(engine) == []
+
+
+def test_note_control_characters_and_trimmed_length(database, engine, capsys):
+    refresh(database)
+    for char in ("\n", "\t", "\x1b", "\x00", "\x85", "\x7f"):
+        assert universe.main(["add", "AAPL", "--note", f"valid{char}"]) == 2
+        assert "control characters" in capsys.readouterr().err
+    assert universe.main(["add", "AAPL", "--note", " " + "é" * 201]) == 2
+    assert tracked(engine) == []
+    assert universe.main(["add", "AAPL", "--note", " " + "é" * 200 + " "]) == 0
+    assert tracked(engine)[0].note == "é" * 200
+    assert universe.main(["remove", "AAPL"]) == 0
+    assert universe.main(["add", "AAPL", "--note", "   "]) == 0
+    assert tracked(engine)[0].note is None

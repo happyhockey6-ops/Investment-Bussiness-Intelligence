@@ -323,8 +323,11 @@ docker compose run --rm universe list --all
 For a local installation, the equivalent command is `python -m ibi.universe`.
 Add and remove use the shared `/var/lock/trusty` directory. A busy lock returns
 75 immediately. An invalid or ambiguous identifier or a full active list returns
-2. Resolve an ambiguous ticker by supplying its exact CIK from the current
-snapshot. Listing defaults to active companies and runs without the lock.
+2. Addition and reactivation resolve identifiers against the newest local SEC
+listings snapshot. Removal uses the stored CIK or ticker, even if the company
+has disappeared from the SEC directory or its ticker has been reassigned.
+If several active records match a ticker, remove by exact stored CIK.
+Listing defaults to active companies and runs without the lock.
 
 The limit is 50 active companies. Removing a company retains its membership
 record and evidence. Reactivation keeps the original added timestamp and

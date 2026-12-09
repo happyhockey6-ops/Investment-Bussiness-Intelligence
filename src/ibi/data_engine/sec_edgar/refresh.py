@@ -213,7 +213,8 @@ def _finalize_item(session, run_id, company, result, reason, duration_ms, attemp
         item.error_category = reason
         item.error_type = _safe(result.error_type, 100) if result.error_type else None
         item.error_summary = _safe(_SUMMARIES[reason], 300)
-        item.metrics_status = "failed" if result.metrics_status == "failed" else "not_requested"
+        if item.metrics_status == "pending":
+            item.metrics_status = "failed" if result.metrics_status == "failed" else "not_requested"
     item.finished_at = datetime.now(UTC)
     item.duration_ms = duration_ms
     session.get(RefreshRunRecord, run_id).http_attempts = attempts

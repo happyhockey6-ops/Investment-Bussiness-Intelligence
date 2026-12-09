@@ -19,6 +19,7 @@ from ibi.data_engine.sec_edgar import client, ingest, pacing, refresh
 from ibi.db.models import (
     FilingRecord,
     FinancialDataPointRecord,
+    MetricGenerationRecord,
     RefreshItemRecord,
     RefreshMetricCheckRecord,
     RefreshRunRecord,
@@ -413,14 +414,7 @@ def metric_checks(engine, item):
     return [r for r in all_rows(engine, RefreshMetricCheckRecord) if r.item_id == item.id]
 
 
-def test_metric_watermarks_verify_new_irrelevant_input(engine, harness, monkeypatch):
-    from ibi.financial_engine import results_store
-
-    assert harness.add(1) == 0
-    assert harness.run() == 0
-    _, (first,) = audit(engine)
-    assert {check.outcome for check in metric_checks(engine, first)} == {"created"}
-    assert SECRET not in str(all_rows(engine, RefreshMetricCheckRecord))
+def add_unrelated_fact(engine):
     with Session(engine) as session, session.begin():
         fact = session.query(FinancialDataPointRecord).first()
         fields = {
@@ -429,6 +423,17 @@ def test_metric_watermarks_verify_new_irrelevant_input(engine, harness, monkeypa
             if c.name not in {"id", "metric_id"}
         }
         session.add(FinancialDataPointRecord(metric_id="us-gaap:UnrelatedFixture", **fields))
+
+
+def test_metric_watermarks_verify_new_irrelevant_input(engine, harness, monkeypatch):
+    from ibi.financial_engine import results_store
+
+    assert harness.add(1) == 0
+    assert harness.run() == 0
+    _, (first,) = audit(engine)
+    assert {check.outcome for check in metric_checks(engine, first)} == {"created"}
+    assert SECRET not in str(all_rows(engine, RefreshMetricCheckRecord))
+    add_unrelated_fact(engine)
 
     assert harness.run() == 0
     _, (second,) = audit(engine)
@@ -495,3 +500,106 @@ def test_failed_metric_transaction_retries_even_when_sec_is_unchanged(engine, ha
     _, (retried,) = audit(engine)
     assert retried.status == "unchanged" and retried.metrics_status == "built"
     assert {c.outcome for c in metric_checks(engine, retried)} == {"created"}
+
+
+def test_interrupt_inside_metrics_callback_rolls_back_builds_and_checks(
+    engine, harness, monkeypatch
+):
+    assert harness.add(1) == 0
+    stage_metrics = refresh._stage_metrics
+
+    def interrupt(session, run_id, cik, checks):
+        stage_metrics(session, run_id, cik, checks)
+        session.flush()
+        assert len(session.scalars(select(MetricGenerationRecord)).all()) == 2
+        assert len(session.scalars(select(RefreshMetricCheckRecord)).all()) == 2
+        assert refresh._find_item(session, run_id, cik).metrics_status == "built"
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(refresh, "_stage_metrics", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            harness.run()
+    run, (item,) = audit(engine)
+    assert run.abort_reason == "interrupted" and item.metrics_status == "interrupted"
+    assert item.status == "changed" and reconstruct(engine, item) == (2, 1)
+    assert not complete(engine, run.id) and metric_checks(engine, item) == []
+    assert all_rows(engine, MetricGenerationRecord) == []
+    assert harness.run() == 0
+    _, (recovered,) = audit(engine)
+    assert recovered.status == "unchanged" and recovered.metrics_status == "built"
+    assert {check.outcome for check in metric_checks(engine, recovered)} == {"created"}
+
+
+def test_interrupt_after_metrics_commit_preserves_audit_but_excludes_unfinalized(
+    engine,
+    harness,
+    monkeypatch,
+):
+    from ibi.financial_engine import results_store
+
+    assert harness.add(1) == 0
+    assert harness.run() == 0
+    old_generations = all_rows(engine, MetricGenerationRecord)
+    add_unrelated_fact(engine)
+
+    def interrupt(*args, **kwargs):
+        raise SystemExit(99)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(refresh, "_finalize_item", interrupt)
+        with pytest.raises(SystemExit, match="99"):
+            harness.run()
+    run, (item,) = audit(engine)
+    assert run.status == "failed" and run.abort_reason == "interrupted"
+    assert item.metrics_status == "built" and item.duration_ms is None
+    checks = metric_checks(engine, item)
+    assert len(checks) == 2 and {check.outcome for check in checks} == {"unchanged"}
+    assert all_rows(engine, MetricGenerationRecord) == old_generations
+    assert not complete(engine, run.id)
+
+    calls = []
+    build = results_store.build_generation
+
+    def observe(*args):
+        calls.append(args[2])
+        return build(*args)
+
+    monkeypatch.setattr(results_store, "build_generation", observe)
+    assert harness.run() == 0
+    run, (recovered,) = audit(engine)
+    assert len(calls) == 2
+    assert recovered.metrics_status == "built" and complete(engine, run.id)
+    assert harness.run() == 0
+    _, (verified,) = audit(engine)
+    assert len(calls) == 2
+    assert verified.metrics_status == "skipped_unchanged"
+    assert {check.outcome for check in metric_checks(engine, verified)} == {"skipped_verified"}
+
+
+@pytest.mark.parametrize(
+    "status, metrics_status",
+    [
+        ("changed", "pending"),
+        ("changed", "interrupted"),
+        ("failed", "built"),
+        ("interrupted", "built"),
+    ],
+)
+def test_verifier_excludes_checks_from_ineligible_items(
+    engine,
+    harness,
+    status,
+    metrics_status,
+):
+    assert harness.add(1) == 0
+    assert harness.run() == 0
+    add_unrelated_fact(engine)
+    assert harness.run() == 0
+    _, (checked,) = audit(engine)
+    with Session(engine) as session, session.begin():
+        item = session.get(RefreshItemRecord, checked.id)
+        item.status, item.metrics_status = status, metrics_status
+    assert harness.run() == 0
+    _, (current,) = audit(engine)
+    assert {check.outcome for check in metric_checks(engine, current)} == {"unchanged"}

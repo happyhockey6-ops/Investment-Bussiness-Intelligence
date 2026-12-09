@@ -52,4 +52,15 @@ jobs:
           python -m alembic upgrade head
           python -m alembic check
       - name: Run PostgreSQL, SQLite and unit tests (PostgreSQL skips forbidden)
-        run: python -m pytest --require-postgres -ra
+        # An explicit -m replaces the default live-network exclusion.
+        env:
+          PYTEST_ADDOPTS: >-
+            --deselect=tests/integration/test_sec_edgar_live.py
+            --deselect=tests/integration/test_phase2b_full_data_live.py
+        run: python -m pytest --require-postgres -m "not browser" -ra
+      - name: Install pinned browser test dependency
+        run: python -m pip install playwright==1.56.0
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Mobile fixture browser tests
+        run: python -m pytest tests/browser -m browser -ra

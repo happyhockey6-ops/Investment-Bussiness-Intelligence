@@ -38,10 +38,11 @@ ibi = ["validation/*.json"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
+    "browser: offline Playwright browser tests",
     "integration: requires a live database or external service",
     "live_network: makes real external network calls; opt-in only, never run by default",
 ]
-addopts = "-m \"not live_network\""
+addopts = "-m \"not live_network and not browser\""
 
 [tool.ruff]
 line-length = 100

@@ -6,6 +6,8 @@ came from; restated and conflicting values are marked, never hidden.
 
 from __future__ import annotations
 
+from collections import Counter
+from datetime import UTC
 from decimal import Decimal
 from html import escape
 
@@ -26,41 +28,59 @@ from ibi.research.fundamentals import (
 )
 
 _STYLE = """
-:root{--bg:#fff;--fg:#14171a;--muted:#5b6670;--line:#e3e7ea;--accent:#1f5fbf;
---warn:#8a5a00;--warnbg:#fff4dc;--bad:#a1262b;--badbg:#fde8e8;--head:#f6f8f9}
-@media (prefers-color-scheme:dark){:root{--bg:#121417;--fg:#e8eaed;--muted:#9aa3ab;
---line:#2b3036;--accent:#7fb0ff;--warn:#f3c16b;--warnbg:#3a2e14;--bad:#ff8f8f;
---badbg:#3a1c1e;--head:#1a1d21}}
+:root{color-scheme:dark;--bg:#10191b;--card:#192527;--fg:#f2f5ef;--muted:#bbcac5;
+--line:#718783;--accent:#88e0bb;--ink:#10291f;--warn:#ffd096;--bad:#ffb5aa}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f3f5ef;--card:#ffffff;
+--fg:#172821;--muted:#465e53;--line:#71847a;--accent:#166342;--ink:#ffffff;
+--warn:#774400;--bad:#942e28}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
-font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-main{max-width:1100px;margin:0 auto;padding:16px}a{color:var(--accent)}
-h1{font-size:1.4rem;margin:.2rem 0}h2{font-size:1.05rem;margin:1.4rem 0 .4rem}
-.muted{color:var(--muted)}.small{font-size:.82rem}
-form{display:flex;gap:8px;margin:12px 0}input[type=search]{flex:1;min-width:0;
-padding:10px 12px;font-size:16px;border:1px solid var(--line);border-radius:8px;
-background:var(--bg);color:var(--fg)}button{padding:10px 16px;font-size:16px;
-border:0;border-radius:8px;background:var(--accent);color:#fff}
-.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);
-border-radius:8px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
-th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
-th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:var(--bg);
-white-space:normal;min-width:8.5rem;max-width:40vw}.unit{display:block;font-weight:400}
-thead th{background:var(--head)}tbody tr:last-child td{border-bottom:0}
-.restated{background:var(--warnbg);color:var(--warn)}
-.conflict{background:var(--badbg);color:var(--bad)}
-sup a{text-decoration:none;font-size:.7rem}ul.results{padding-left:1.1rem}
-summary{cursor:pointer;color:var(--accent);white-space:normal}
-details{text-align:left;white-space:normal;max-width:22rem;min-width:7rem}
-details ul{padding-left:1.2rem;overflow-wrap:anywhere}
-summary:focus-visible{outline:2px solid var(--accent)}
-.unverified{background:var(--warnbg);color:var(--warn)}
-.directory{overflow-wrap:anywhere}.directory-results{list-style:none;padding:0;margin:16px 0}
-.directory-results li{padding:12px 0;border-bottom:1px solid var(--line)}
-.directory-results a{display:block;font-size:1rem}.directory-results strong{margin-right:8px}
-.directory-meta{margin-top:4px}.badge{display:inline-block;padding:2px 7px;border-radius:5px;
-background:var(--head);font-size:.82rem}.listing-provenance{overflow-wrap:anywhere}
-.command{display:block;padding:12px;border:1px solid var(--line);border-radius:8px;
-white-space:pre-wrap;overflow-wrap:anywhere;font-size:.86rem}
+font:16px/1.5 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere}
+main,.bar{max-width:1100px;margin:auto;padding:16px}main{padding-bottom:48px}
+header{background:var(--card);border-bottom:1px solid var(--line)}
+.bar,form{display:flex;gap:8px;align-items:center}.bar{padding-block:8px;justify-content:space-between}
+.bar form{max-width:17rem;min-width:0}.brand,h1,h2{font-family:Georgia,serif}
+.brand{font-size:1.45rem;font-weight:bold;text-decoration:none;color:var(--fg)}
+input,button{font:inherit;min-height:44px;border-radius:7px;padding:6px 11px}
+input{flex:1;min-width:44px;width:100%;background:var(--bg);color:var(--fg);
+border:1px solid var(--line)}
+input::placeholder{color:var(--muted)}button{flex:none;white-space:nowrap;background:var(--accent);color:var(--ink);
+border:0;font-weight:650;cursor:pointer}a,summary{color:var(--accent)}
+a,summary,button{min-height:44px;min-width:44px}a{display:inline-flex;align-items:center}
+summary{cursor:pointer;align-content:center;padding:8px 0}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+h1,h2,h3,p{margin:0 0 .55rem}h1{font-size:clamp(1.8rem,5vw,2.8rem);line-height:1.12}
+h2{font-size:1.5rem}h3{font-size:1.08rem}.muted,.unit,dt,.fy{color:var(--muted)}
+.small,.unit,.fy,.badge{font-size:.85rem}.directory,.hero,.item,.guide,.source-box{
+background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.hero,.directory{border-top:3px solid var(--accent)}.directory form{margin:8px 0 20px}
+.directory-results{list-style:none;padding:0;display:grid;gap:8px}
+.directory-results a{display:grid;padding:12px;border:1px solid var(--line);border-radius:8px;
+text-decoration:none;background:var(--bg)}.directory-results strong{color:var(--fg)}
+.badge{display:inline-block;width:fit-content;border:1px solid currentColor;color:var(--muted);
+border-radius:5px;padding:0 6px;font-weight:550}
+.listing-provenance{border-top:1px solid var(--line)}
+.command{display:block;background:var(--bg);border:1px solid var(--line);border-radius:6px;
+padding:12px;white-space:pre-wrap;user-select:all}.counts{margin:8px 0;color:var(--muted)}
+nav{display:flex;flex-wrap:wrap;gap:4px;padding:8px 0;background:var(--bg);z-index:2}
+nav a{padding:4px 7px;font-size:.85rem;font-weight:600;text-decoration:none;
+border:1px solid var(--line);border-radius:7px;background:var(--card)}
+section{scroll-margin-top:7.5rem;margin:18px 0}.cards{display:grid;gap:10px}
+.item{min-width:0}.unit{display:block;font-weight:normal}.years{display:grid;
+grid-template-columns:repeat(2,minmax(0,1fr))}.years>details:only-child{grid-column:1/-1}
+.value{display:grid;align-content:start;gap:4px;padding:9px 6px;min-height:44px}
+.value>.number,.value>.badge{grid-column:1/-1}.number{color:var(--fg);font-size:1.18rem;font-weight:650;font-variant-numeric:tabular-nums}
+.value::after{content:"＋";grid-column:2;grid-row:1;text-align:right}
+details[open]>.value::after{content:"−"}
+.years>details:nth-child(2)>.value{border-left:1px solid var(--line)}
+.panel{background:var(--bg);padding:12px;border-radius:6px;font-size:.94rem}
+.years>details:not(:only-child)>.panel{width:200%}.years>details:nth-child(2)>.panel{margin-left:-100%}
+.history{border-top:1px solid var(--line);margin-top:6px}.history>summary{font-size:.9rem}
+dl{margin:10px 0;padding:8px 0;border-top:1px solid var(--line)}
+dt{font-size:.82rem}dd{margin:0 0 6px;font-variant-numeric:tabular-nums}
+.role{font-size:1rem;font-weight:bold;color:var(--fg)}.restated,.unverified{color:var(--warn)}
+.conflict{color:var(--bad)}.guide{margin-top:16px}.guide p{max-width:75ch}
+@media(max-width:899px){nav{position:sticky;top:0}}
+@media(min-width:900px){.cards{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}}
 """
 
 
@@ -70,7 +90,10 @@ def _page(title: str, body: str) -> str:
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         "<meta name=robots content='noindex,nofollow'>"
         f"<title>{escape(title)}</title><style>{_STYLE}</style></head>"
-        f"<body><main>{body}</main></body></html>"
+        "<body><header><div class=bar><a class=brand href='/'>Trusty</a>"
+        "<form action='/' role=search><input name=q aria-label='Search directory' "
+        "placeholder='Find a company'><button>Go</button></form></div></header>"
+        f"<main>{body}</main></body></html>"
     )
 
 
@@ -78,7 +101,7 @@ def _search_form(q: str = "") -> str:
     return (
         "<form action='/' method=get role=search>"
         f"<input type=search name=q value='{escape(q, quote=True)}' "
-        "placeholder='Ticker or company name' aria-label='Ticker or company name' "
+        "id=directory-query placeholder='e.g. AAPL' "
         "autocapitalize=characters autocomplete=off>"
         "<button type=submit>Research</button></form>"
     )
@@ -97,12 +120,12 @@ def _directory_results(matches: list[Company]) -> str:
         "<ul class=directory-results>"
         + "".join(
             f"<li><a href='{escape(company.url, quote=True)}'>"
-            f"<strong>{escape(company.entity.ticker or '')}</strong>"
-            f"{escape(company.entity.canonical_name)}</a>"
+            f"<strong>{escape(company.entity.canonical_name)}</strong>"
+            f"{escape(company.entity.ticker or '')}"
             f"<div class='directory-meta muted small'>CIK {company.entity.cik} · "
             f"{escape(company.exchange or 'Exchange not reported')} · "
-            f"<span class=badge>{'Ingested' if company.ingested else 'Not yet ingested'}</span>"
-            "</div></li>"
+            f"<span class=badge>{'Ingested' if company.ingested else 'Not ingested'}</span>"
+            "</div></a></li>"
             for company in matches
         )
         + "</ul>"
@@ -116,8 +139,7 @@ def _listing_provenance(snapshot: ListingsSnapshot) -> str:
             f"<p>Listings snapshot · source document {snapshot.source_document_id} · "
             f"retrieved <time datetime='{escape(snapshot.retrieval_date or '', quote=True)}'>"
             f"{escape(snapshot.retrieval_date or 'Unknown retrieval time')}</time></p>"
-            f"<p><a href='{escape(snapshot.source_url or '', quote=True)}' "
-            f"rel=noreferrer target=_blank>SEC listings source</a> · "
+            f"<p>{_sec_link(snapshot.source_url, 'SEC listings source')} · "
             f"SHA-256 <code>{escape(snapshot.content_sha256 or 'not recorded')}</code></p>"
         )
     if snapshot.resolution_source == "fixed_universe":
@@ -128,8 +150,8 @@ def _listing_provenance(snapshot: ListingsSnapshot) -> str:
         )
         details += f"<p>{reason}. Using the fixed default coverage.</p>"
     return (
-        "<aside class='listing-provenance muted small' aria-label='Listing provenance'>"
-        f"{details}</aside>"
+        "<details class='listing-provenance muted small'><summary>Data source</summary>"
+        f"{details}</details>"
     )
 
 
@@ -146,11 +168,12 @@ def home_page(q: str, matches: list[Company], snapshot: ListingsSnapshot) -> str
     return _page(
         "Trusty",
         (
-            "<div class=directory><h1>Trusty</h1><p class=muted>Private investment research. "
+            "<div class=directory><h1>Company research</h1><p class=muted>"
             "Sourced, "
             "reproducible fundamentals from SEC filings.</p>"
+            + "<label for=directory-query>Ticker, company name or CIK</label>"
             + _search_form(q)
-            + "<h2>Company search</h2>"
+            + "<h2>Companies</h2>"
             + found
             + _listing_provenance(snapshot)
             + "</div>"
@@ -190,7 +213,7 @@ def unknown_page(query: str, snapshot: ListingsSnapshot) -> str:
     return _page(
         "Company not found",
         (
-            "<div class=directory><h1>Company not found</h1>"
+            "<div class=directory><h1>Company not found</h1><span class=badge>Unknown</span>"
             f"<p>No exact ticker or CIK matches “{escape(query)}”.</p>"
             "<p><a href='/'>Back to company search</a></p>"
             + _listing_provenance(snapshot)
@@ -203,7 +226,7 @@ def conflict_page(query: str, conflict: ConflictingEvidence, snapshot: ListingsS
     return _page(
         "Conflicting ticker",
         (
-            "<div class=directory><h1>Conflicting ticker</h1>"
+            "<div class=directory><h1>Conflicting ticker</h1><span class=badge>Conflicting</span>"
             f"<p>“{escape(query)}” is associated with more than one SEC CIK. "
             "No company has been selected. Choose a candidate by its CIK:</p>"
             + _directory_results(list(conflict.candidate_values))
@@ -221,131 +244,188 @@ def format_value(value: Decimal, unit: str) -> str:
     return f"{millions:,.0f}" if abs(millions) >= 10 else f"{millions:,.1f}"
 
 
-def _source_title(s: Source, label: str) -> str:
+def _sec_link(url, label):
+    text = escape(label)
+    if not url or not url.startswith("https://www.sec.gov/"):
+        return text
+    return f"<a href='{escape(url, quote=True)}' target=_blank rel=noreferrer>{text}</a>"
+
+
+def _utc(value):
+    utc = value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    return utc.isoformat(sep=" ").replace("+00:00", " UTC")
+
+
+def _fields(role, fields):
+    # Callers supply escaped text or a validated filing link.
     return (
-        f"{label}: {s.value} ({s.tag}) — {s.form_type} accession {s.accession_number}, "
-        f"public {s.known_available_at:%Y-%m-%d %H:%M} UTC"
+        f"<dl><dt>Role</dt><dd class=role>{escape(role)}</dd>"
+        + "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields)
+        + "</dl>"
     )
 
 
-def _source_details(s: Source, label: str) -> str:
-    return (
-        f"<li>{escape(_source_title(s, label))}; fact {s.fact_id}; "
-        f"precision {escape(s.availability_precision)} "
-        f"<a href='{escape(s.url, quote=True)}' rel=noreferrer target=_blank>"
-        "Source filing</a></li>"
+def _source_details(s: Source, role: str, unit: str) -> str:
+    return _fields(
+        role,
+        [
+            ("Form", escape(s.form_type or "Unknown")),
+            ("Filing", _sec_link(s.url, s.accession_number)),
+            ("XBRL tag", escape(s.tag)),
+            ("Exact value", f"{s.value} {escape(unit)}"),
+            ("Public since", f"{_utc(s.known_available_at)} · {escape(s.availability_precision)}"),
+            ("Fact ID", str(s.fact_id)),
+        ],
     )
 
 
-def _notice_details(notice: FilingNotice) -> str:
-    return (
-        f"<li>Non-reliance notice: {escape(notice.form_type)} "
-        f"{escape(notice.accession_number)}, items {escape(notice.items or '')}, "
-        f"public {notice.known_available_at:%Y-%m-%d %H:%M} UTC; "
-        f"precision {escape(notice.availability_precision)} "
-        f"<a href='{escape(notice.url, quote=True)}' rel=noreferrer target=_blank>"
-        "Notice filing</a></li>"
+def _notice_details(n: FilingNotice) -> str:
+    return _fields(
+        "Non-reliance notice",
+        [
+            ("Notice filing", _sec_link(n.url, n.accession_number)),
+            ("Form", escape(n.form_type)),
+            ("Items", escape(n.items or "Unknown")),
+            ("Filing date", n.filing_date.isoformat()),
+            ("Public since", f"{_utc(n.known_available_at)} · {escape(n.availability_precision)}"),
+        ],
     )
 
 
-def _cell_html(cell: Cell, unit: str) -> str:
-    if cell.status is CellStatus.MISSING and not cell.evidence:
-        return (
-            "<td class=muted>— <span class=small>"
-            "Not reported in an eligible annual filing</span></td>"
-        )
-    css = ""
-    if cell.status is CellStatus.CONFLICTING:
-        css, display = " class=conflict", "conflicting"
-    elif cell.status is CellStatus.UNVERIFIED_REVISION:
-        css, display = " class=unverified", "unverified revision"
-    elif cell.status is CellStatus.MISSING:
-        display = "—"
-    else:
-        assert cell.source is not None and cell.value is not None
-        display = escape(format_value(cell.value, unit))
-        if cell.status is CellStatus.RESTATED:
-            css, display = " class=restated", display + " R"
+_STATUS = {
+    CellStatus.VALUE: "Value",
+    CellStatus.RESTATED: "Restated (R)",
+    CellStatus.CONFLICTING: "Conflicting",
+    CellStatus.UNVERIFIED_REVISION: "Unverified revision",
+    CellStatus.MISSING: "Missing",
+}
+
+
+def _reason(cell):
+    return "".join(f"<p>{escape(text)}</p>" for text in (cell.reason_code, cell.detail) if text)
+
+
+def _value(year, display, status, panel, group):
+    name = f" name='{escape(group, quote=True)}'" if group else ""
+    return (
+        f"<details{name}><summary class=value><span class=fy>{escape(year)}</span>"
+        f"<span class=number>{display}</span><span class=badge>{status}</span></summary>"
+        f"<div class=panel>{panel}</div></details>"
+    )
+
+
+def _cell_html(cell: Cell, unit: str, year="", group="") -> str:
     entries = []
     seen = set()
-    for label, sources in (
+    for role, sources in (
         ("Annual basis", (cell.source,) if cell.source else ()),
         ("Originally reported", (cell.original,) if cell.original else ()),
         ("Conflicting evidence", cell.conflicting),
-        ("Supporting/revision evidence", cell.evidence),
+        ("Supporting or revision evidence", cell.evidence),
         ("Historical disagreement (superseded)", cell.historical_conflicts),
     ):
         for source in sources:
-            key = (label, source.fact_id)
-            if key not in seen:
-                entries.append(_source_details(source, label))
-                seen.add(key)
-    entries.extend(_notice_details(notice) for notice in cell.notices)
-    reason = (
-        f"<p>{escape(cell.reason_code or '')}: {escape(cell.detail)}</p>" if cell.detail else ""
+            if (role, source) not in seen:
+                entries.append(_source_details(source, role, unit))
+                seen.add((role, source))
+    reason = _reason(cell)
+    if cell.status == CellStatus.MISSING and not reason:
+        reason = "<p>Not reported in an eligible annual filing</p>"
+    panel = reason + "".join(entries) + "".join(map(_notice_details, cell.notices))
+    display = "—"
+    if cell.status in (CellStatus.VALUE, CellStatus.RESTATED) and cell.value is not None:
+        display = format_value(cell.value, unit)
+    status = _STATUS[cell.status]
+    css = {
+        CellStatus.RESTATED: "restated",
+        CellStatus.CONFLICTING: "conflict",
+        CellStatus.UNVERIFIED_REVISION: "unverified",
+    }.get(cell.status)
+    return _value(
+        year, display, f"<span class={css}>{status}</span>" if css else status, panel, group
     )
-    details = (
-        "<details><summary>Sources and evidence</summary>"
-        + reason
-        + "<ul>"
-        + "".join(entries)
-        + "</ul></details>"
-    )
-    return f"<td{css}>{display}{details}</td>"
 
 
-def _derived_html(cell: DerivedCell | None, metric: str, cik: int) -> str:
+def _derived_html(cell: DerivedCell | None, metric: str, cik: int, year="", group="") -> str:
     if cell is None:
-        return "<td class=muted>— Not computed</td>"
-    if cell.status != "value" or cell.value is None:
-        display = f"<span class=muted>— {escape(cell.status)}</span>"
-    else:
+        return _value(year, "—", "Missing", "Not computed", group)
+    display = "—"
+    if cell.status == "value" and cell.value is not None:
         display = (
             f"{cell.value * 100:,.1f}%"
             if metric == "ibi:gross_margin"
-            else escape(format_value(cell.value, "USD"))
+            else format_value(cell.value, "USD")
         )
+    status = {
+        "value": "Value",
+        "not_computed": "Missing",
+        "ConflictingEvidence": "Conflicting",
+        "UnverifiedRevision": "Unverified revision",
+    }.get(cell.status, cell.status)
     versions = cell.versions
-    version_text = (
-        f"formula {versions.calculation_version}, policy {versions.selection_policy_version}"
-        if versions
-        else "versions unavailable"
+    basis = cell.basis_accession
+    metadata = _fields(
+        "Calculation",
+        [
+            ("Status", escape(cell.status)),
+            (
+                "Versions",
+                f"formula {escape(versions.calculation_version)}, policy "
+                f"{escape(versions.selection_policy_version)}"
+                if versions
+                else "Unavailable",
+            ),
+            ("Result / generation ID", f"{cell.result_id} / {cell.generation_id}"),
+            (
+                "Basis accession",
+                _sec_link(filing_url(cik, basis, None), basis) if basis else "Unavailable",
+            ),
+            ("Effective from", _utc(cell.effective_from) if cell.effective_from else "Unavailable"),
+            ("Revision kind", escape(cell.revision_kind or "none")),
+        ],
     )
-    effective = cell.effective_from.isoformat() if cell.effective_from else "unavailable"
-    metadata = (
-        f"<p>Result {cell.result_id}; generation {cell.generation_id}; {escape(version_text)}; "
-        f"basis {escape(cell.basis_accession or 'unavailable')}; "
-        f"effective {escape(effective)}; "
-        f"revision {escape(cell.revision_kind or 'none')}</p>"
-    )
-    evidence = "".join(
-        f"<li>{escape(e.role)} / {escape(e.relation)}: {escape(e.metric_id)} = {e.value}; "
-        f"fact {e.fact_id}; {escape(e.form_type or 'unknown form')}; "
-        f"public {e.known_available_at:%Y-%m-%d %H:%M} UTC; "
-        f"<a href='{escape(filing_url(cik, e.accession_number, None), quote=True)}' "
-        f"rel=noreferrer target=_blank>{escape(e.accession_number)}</a></li>"
+    inputs = "".join(
+        _fields(
+            f"{e.role} / {e.relation}",
+            [
+                ("Metric", escape(e.metric_id)),
+                ("Value", str(e.value)),
+                ("Fact ID", str(e.fact_id)),
+                ("Form", escape(e.form_type or "Unknown")),
+                ("Public since", _utc(e.known_available_at)),
+                (
+                    "Filing",
+                    _sec_link(filing_url(cik, e.accession_number, None), e.accession_number),
+                ),
+            ],
+        )
         for e in cell.evidence
     )
-    reason = (
-        f"<p>{escape(cell.reason_code or '')}: {escape(cell.detail)}</p>" if cell.detail else ""
-    )
-    return (
-        f"<td>{display}<details><summary>Calculation and evidence</summary>"
-        + metadata
-        + reason
-        + "<ul>"
-        + evidence
-        + "".join(_notice_details(n) for n in cell.notices)
-        + "</ul></details></td>"
+    return _value(
+        year,
+        display,
+        escape(status),
+        _reason(cell) + metadata + inputs + "".join(map(_notice_details, cell.notices)),
+        group,
     )
 
 
 _UNIT_NOTE = {"USD": "USD millions", "USD/shares": "USD per share", "shares": "millions"}
-_STATEMENT_TITLE = {
-    Statement.INCOME: "Income statement",
-    Statement.CASH_FLOW: "Cash flow",
-    Statement.BALANCE_SHEET: "Balance sheet (fiscal year-end)",
-}
+_SECTIONS = (
+    (Statement.INCOME, "income", "Income statement"),
+    (Statement.CASH_FLOW, "cash-flow", "Cash flow"),
+    (Statement.BALANCE_SHEET, "balance-sheet", "Balance sheet (fiscal year-end)"),
+)
+
+
+def _card(label, unit, cells, calculated=False):
+    badge = "<span class=badge>Calculation</span>" if calculated else ""
+    return (
+        f"<article class=item>{badge}<h3>{escape(label)}"
+        f"<span class='muted small unit'>{escape(unit)}</span></h3>"
+        f"<div class=years>{''.join(cells[:2])}</div><details class=history>"
+        f"<summary>All years ({len(cells)})</summary>{''.join(cells)}</details></article>"
+    )
 
 
 def company_page(
@@ -354,65 +434,87 @@ def company_page(
     *,
     listing_snapshot: ListingsSnapshot | None = None,
 ) -> str:
+    years = sorted(f.years, key=lambda y: y.end, reverse=True)
     head = (
-        f"<p class=small><a href='/'>← Search</a></p>"
-        f"<h1>{escape(entity.canonical_name)} <span class=muted>"
-        f"{escape(entity.ticker or '')}</span></h1>"
-        f"<p class='muted small'>SEC CIK {entity.cik} · as of "
-        f"{f.as_of:%Y-%m-%d %H:%M} UTC · statement v{escape(f.statement_version)}</p>"
+        f"<div class=hero><h1>{escape(entity.canonical_name)}</h1>"
+        f"<p>{escape(entity.ticker or '')} · SEC CIK {entity.cik}</p>"
+        f"<p class='muted small'>as of {_utc(f.as_of)} · "
+        f"statement v{escape(f.statement_version)}</p>"
     )
-    if listing_snapshot is not None:
+    if years:
+        counts = Counter(f.rows[item.key][years[0].end].status for item in LINE_ITEMS)
+        head += (
+            f"<strong>Latest fiscal year · {years[0].label}</strong><p class='counts small'>"
+            + " · ".join(f"{counts[k]} {v}" for k, v in _STATUS.items())
+            + "</p>"
+        )
+    if listing_snapshot:
         head += _listing_provenance(listing_snapshot)
-    if not f.has_data:
+    head += "</div>"
+    if not years:
         return _page(
             entity.canonical_name,
-            head
-            + (
-                "<p>No annual (10-K) figures are stored for this company yet. "
-                "Run SEC ingestion first.</p>"
-            ),
+            head + "<p>No annual (10-K) figures are stored for this "
+            "company yet. Run SEC ingestion first.</p>",
         )
-    years = "".join(f"<th scope=col>{escape(y.label)}</th>" for y in f.years)
+    nav = (
+        "<nav aria-label='Statements'>"
+        + "".join(
+            f"<a href='#{key}'>{name}</a>"
+            for key, name in (
+                ("income", "Income"),
+                ("cash-flow", "Cash flow"),
+                ("balance-sheet", "Balance sheet"),
+                ("metrics", "Metrics"),
+            )
+        )
+        + "</nav>"
+    )
     sections = []
-    for statement, title in _STATEMENT_TITLE.items():
-        rows = "".join(
-            f"<tr><th scope=row>{escape(item.label)} "
-            f"<span class='muted small unit'>{escape(_UNIT_NOTE[item.unit])}</span></th>"
-            + "".join(_cell_html(f.rows[item.key][y.end], item.unit) for y in f.years)
-            + "</tr>"
+    for statement, key, title in _SECTIONS:
+        cards = "".join(
+            _card(
+                item.label,
+                _UNIT_NOTE[item.unit],
+                [_cell_html(f.rows[item.key][y.end], item.unit, y.label, item.key) for y in years],
+            )
             for item in LINE_ITEMS
-            if item.statement is statement
+            if item.statement == statement
         )
         sections.append(
-            f"<h2>{title}</h2><div class=scroll><table><thead><tr><th scope=col>"
-            f"</th>{years}</tr></thead><tbody>{rows}</tbody></table></div>"
+            f"<section id={key}><h2>{title}</h2><div class=cards>{cards}</div></section>"
         )
-    derived_rows = "".join(
-        f"<tr><th scope=row>{escape(label)}"
-        + (
-            "<span class='muted small unit'>USD millions</span>"
-            if metric == "ibi:free_cash_flow"
-            else ""
+    metrics = "".join(
+        _card(
+            label,
+            "USD millions" if key == "ibi:free_cash_flow" else "Percent",
+            [
+                _derived_html(f.derived.get(key, {}).get(y.end), key, entity.cik, y.label, key)
+                for y in years
+            ],
+            True,
         )
-        + "</th>"
-        + "".join(
-            _derived_html(f.derived.get(metric, {}).get(y.end), metric, entity.cik) for y in f.years
-        )
-        + "</tr>"
-        for metric, label in DERIVED_METRICS
-    )
-    sections.append(
-        "<h2>Calculated metrics</h2><div class=scroll><table><thead><tr><th scope=col>"
-        f"</th>{years}</tr></thead><tbody>{derived_rows}</tbody></table></div>"
+        for key, label in DERIVED_METRICS
     )
     legend = (
-        "<p class='muted small'>Annual values come from eligible 10-K/10-K/A filings. "
-        "Open Sources and evidence for exact values, tags, filing links and public dates. "
-        "R marks a changed annual value with an unambiguous original. "
-        "Conflicting and unverified revisions have no accepted value. "
-        "Historical disagreements remain available separately. — means missing or uncertain; "
-        "open the details for the reason. Non-reliance coverage: "
-        f"{escape(f.non_reliance_coverage)}.</p>"
+        "<details class=guide><summary>How to read this page</summary>"
+        "<h3>Facts (reported in SEC filings)</h3><p>Annual values come from eligible 10-K/10-K/A "
+        "filings. Sources and evidence are available by opening a value for exact values, tags, "
+        "filing links and public dates. R marks a changed annual value with an unambiguous "
+        "original. "
+        "Conflicting and unverified revisions have no accepted value. Historical disagreements "
+        "remain available separately. — means missing or uncertain; open the details for "
+        "the reason. "
+        f"Non-reliance coverage: {escape(f.non_reliance_coverage)}.</p>"
+        "<h3>Calculations (derived by Trusty from those facts)</h3>"
+        "<p>Open a calculated value for its version and inputs.</p>"
+        "<p>Market prices and valuation: not available yet.</p></details>"
     )
-
-    return _page(f"{entity.ticker} · Trusty", head + "".join(sections) + legend)
+    return _page(
+        f"{entity.ticker} · Trusty",
+        head
+        + nav
+        + "".join(sections)
+        + f"<section id=metrics><h2>Calculated metrics</h2><div class=cards>{metrics}</div>"
+        f"</section>{legend}",
+    )

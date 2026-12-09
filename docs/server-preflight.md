@@ -5,6 +5,11 @@ results privately. Use an administrator for firewall and Docker inspection.
 If a check fails or ownership of a service is unclear, stop and coordinate
 with its owner. This checklist does not install anything.
 
+For a quick, redacted summary run `sh scripts/trusty-preflight.sh /absolute/planned/backup/dir`.
+It prints only yes/no, counts and versions (no addresses, hostnames, usernames or rules), reports
+`UNKNOWN` whenever a check cannot be determined, and changes nothing. Treat any `UNKNOWN` or
+`funnel: ENABLED` as a stop until reviewed. The detailed table below remains the reference.
+
 | Check | Read-only commands | Pass criteria |
 |---|---|---|
 | OS and kernel | `cat /etc/os-release`, `uname -rmo`, `test ! -e /var/run/reboot-required` | Supported, patched Ubuntu 24.04 LTS kernel, no pending reboot during the install window. |

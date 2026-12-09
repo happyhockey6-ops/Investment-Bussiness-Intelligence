@@ -94,7 +94,7 @@ def test_search_ticker_name_exchange_status_and_provenance(catalog):
     assert apple["ingested"] and apple["ingestion_status"] == "ingested"
     page = catalog.client.get("/", params={"q": "micro"})
     assert "MSFT" in page.text and "MICROSOFT CORP" in page.text
-    assert "Nasdaq" in page.text and "Not yet ingested" in page.text
+    assert "Nasdaq" in page.text and "Not ingested" in page.text
     assert "/companies/CIK0000789019" in page.text
     exact = catalog.client.get("/", params={"q": "nvda"})
     assert "http-equiv=refresh" in exact.text and "/companies/CIK0001045810" in exact.text

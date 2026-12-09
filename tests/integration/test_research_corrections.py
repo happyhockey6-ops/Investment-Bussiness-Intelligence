@@ -413,7 +413,7 @@ def test_uncertainty_details_and_evidence_are_escaped(seeded):
     html = render._cell_html(cell, "USD")
     assert "<script>" not in html and "<img>" not in html and "<svg>" not in html
     assert "&lt;script&gt;" in html and "&lt;svg&gt;" in html
-    assert "unverified revision" in html and "<details>" in html
+    assert "Unverified revision" in html and "<details>" in html
 
 
 @pytest.fixture

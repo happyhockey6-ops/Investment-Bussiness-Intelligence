@@ -89,7 +89,19 @@ def _company_json(company: Company) -> dict:
 
 
 def create_app(session_factory: SessionFactory | None = None) -> FastAPI:
-    app = FastAPI(title="Trusty", version="0.1.0", docs_url="/api/docs", redoc_url=None)
+    app = FastAPI(title="Trusty", version="0.1.0", docs_url=None, redoc_url=None)
+
+    @app.middleware("http")
+    async def html_security_headers(request, call_next):
+        response = await call_next(request)
+        if response.headers.get("content-type", "").split(";")[0] == "text/html":
+            response.headers.update({
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+                "img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            })
+        return response
 
     @contextmanager
     def session() -> Iterator[Session]:

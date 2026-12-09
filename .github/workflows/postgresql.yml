@@ -53,3 +53,9 @@ jobs:
           python -m alembic check
       - name: Run PostgreSQL, SQLite and unit tests (PostgreSQL skips forbidden)
         run: python -m pytest --require-postgres -ra
+      - name: Install pinned browser test dependency
+        run: python -m pip install playwright==1.65.3
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Mobile fixture browser tests
+        run: python -m pytest tests/browser -m "browser and not live_network" -ra

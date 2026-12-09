@@ -6,6 +6,7 @@ import math
 import signal
 import sys
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime
 from threading import current_thread, main_thread
 from time import monotonic
@@ -19,7 +20,13 @@ from ibi.data_engine.sec_edgar.client import SecHttpClient, SecHttpClientConfig
 from ibi.data_engine.sec_edgar.fixed_universe import FixedUniverseEntity
 from ibi.data_engine.sec_edgar.ingest import IngestResult, run_ingestion
 from ibi.db.base import get_session_factory, session_scope
-from ibi.db.models import RefreshItemRecord, RefreshRunRecord, TrackedCompanyRecord
+from ibi.db.models import (
+    RefreshItemRecord,
+    RefreshMetricCheckRecord,
+    RefreshRunRecord,
+    TrackedCompanyRecord,
+)
+from ibi.financial_engine import results_store
 from ibi.logging import configure_logging, get_logger, log_context
 from ibi.universe import resolve_tracked
 
@@ -149,6 +156,53 @@ def _stage_item(session, run_id, cik, result):
     item.facts_written = result.facts_written
 
 
+def _verified_metrics(session, entity_id):
+    """Read the latest successful audit for each metric under the entity lock."""
+    watermarks = results_store.entity_input_watermarks(session, entity_id)
+    versions = results_store.VersionPair("1", "1")
+    check = RefreshMetricCheckRecord
+    latest = (
+        select(func.max(check.id))
+        .join(RefreshItemRecord)
+        .where(
+            RefreshItemRecord.entity_id == entity_id,
+            RefreshItemRecord.status.in_(("changed", "unchanged")),
+            RefreshItemRecord.metrics_status.in_(("built", "skipped_unchanged")),
+            RefreshItemRecord.finished_at.is_not(None),
+            RefreshItemRecord.duration_ms.is_not(None),
+        )
+        .group_by(check.metric_id)
+    )
+    checks = session.scalars(select(check).where(check.id.in_(latest)))
+    return {
+        check.metric_id
+        for check in checks
+        if all(
+            observed >= current
+            for observed, current in zip(
+                (check.fact_watermark, check.filing_watermark, check.quarantine_watermark),
+                watermarks,
+                strict=True,
+            )
+        )
+        and check.policy_manifest_hash
+        == results_store.policy_manifest_hash(check.metric_id, versions)
+    }
+
+
+def _stage_metrics(session, run_id, cik, checks):
+    item = _find_item(session, run_id, cik)
+    session.add_all(
+        RefreshMetricCheckRecord(item_id=item.id, metric_id=metric, **asdict(check))
+        for metric, check in checks.items()
+    )
+    item.metrics_status = (
+        "built"
+        if any(check.outcome in {"created", "unchanged"} for check in checks.values())
+        else "skipped_unchanged"
+    )
+
+
 def _finalize_item(session, run_id, company, result, reason, duration_ms, attempts):
     item = _find_item(session, run_id, company.cik)
     if reason is not None:
@@ -159,11 +213,8 @@ def _finalize_item(session, run_id, company, result, reason, duration_ms, attemp
         item.error_category = reason
         item.error_type = _safe(result.error_type, 100) if result.error_type else None
         item.error_summary = _safe(_SUMMARIES[reason], 300)
-    item.metrics_status = {"failed": "failed", "success": "skipped_unchanged"}.get(
-        result.metrics_status, "not_requested"
-    )
-    if result.metric_builds:
-        item.metrics_status = "built"
+        if item.metrics_status == "pending":
+            item.metrics_status = "failed" if result.metrics_status == "failed" else "not_requested"
     item.finished_at = datetime.now(UTC)
     item.duration_ms = duration_ms
     session.get(RefreshRunRecord, run_id).http_attempts = attempts
@@ -327,6 +378,10 @@ def _run(settings, companies, args, clock):
                     skip_unchanged=True,
                     build_metrics=True,
                     snapshot_outcomes=snapshots,
+                    metric_verifier=_verified_metrics,
+                    on_metrics=lambda session, checks, cik=company.cik: _stage_metrics(
+                        session, run_id, cik, checks
+                    ),
                     on_staged=lambda session, staged, cik=company.cik: _stage_item(
                         session, run_id, cik, staged
                     ),

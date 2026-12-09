@@ -33,13 +33,19 @@ Each company has a committed running item before its first SEC request.
 Ingestion commits the financial rows, endpoint evidence and write counts in
 the same transaction as the item's transition to changed or unchanged.
 At that point metrics are pending and the item timestamp records financial
-completion. The metric phase finalizes status, completion time and duration.
+completion. The metric transaction commits its builds, verification records,
+and metric status together. The CLI then records final completion time and
+duration. Reuse through audit records requires a successful, finalized item,
+matching policy manifest, and coverage of current input watermarks.
 
 SIGTERM and Python interruptions finalize the run as failed with reason
 `interrupted` before propagating the interruption. If a process stops before
 it can record that outcome, the next refresh reconciles stale runs under the
 maintenance lock. Running items become interrupted. Pending metric phases
-become interrupted while preserving committed financial evidence. The run
+become interrupted while preserving committed financial evidence. If the
+metric transaction already committed, its status and checks survive. Checks
+from an item interrupted before finalizing its duration are excluded from
+audit-based reuse. The run
 becomes abandoned, and company counts are recomputed from committed items.
 Compare the recorded total with `companies_planned` to find work that never
 started. HTTP attempt counts after a hard stop include the attempts durably

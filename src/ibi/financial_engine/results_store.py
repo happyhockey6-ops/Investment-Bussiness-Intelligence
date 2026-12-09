@@ -307,15 +307,11 @@ def _stored_keys(
 # ---------------------------------------------------------------------------
 
 
-def current_generation_metrics(session: Session, entity_id: str, versions: VersionPair) -> set[str]:
-    """Return metrics whose committed generation covers the entity's current inputs."""
-    # An older generation may predate a committed ingest whose separate
-    # build failed. Require coverage of current entity input watermarks.
+def entity_input_watermarks(session: Session, entity_id: str) -> tuple[int, int, int]:
+    """Return the highest fact, filing and quarantine IDs for the entity."""
+
     def last_id(model):
-        return (
-            session.scalar(select(func.max(model.id)).where(model.entity_id == entity_id))
-            or 0
-        )
+        return session.scalar(select(func.max(model.id)).where(model.entity_id == entity_id)) or 0
 
     quarantine = (
         session.scalar(
@@ -328,19 +324,38 @@ def current_generation_metrics(session: Session, entity_id: str, versions: Versi
         )
         or 0
     )
-    g = MetricGenerationRecord
-    return set(
-        session.scalars(
-            select(g.metric_id).where(
-                g.entity_id == entity_id,
-                g.calculation_version == versions.calculation_version,
-                g.selection_policy_version == versions.selection_policy_version,
-                g.fact_watermark >= last_id(FinancialDataPointRecord),
-                g.filing_watermark >= last_id(FilingRecord),
-                g.quarantine_watermark >= quarantine,
-            )
-        )
+    return last_id(FinancialDataPointRecord), last_id(FilingRecord), quarantine
+
+
+def policy_manifest_hash(metric_id: str, versions: VersionPair) -> str:
+    """Return the manifest hash for the same policy used by generation builds."""
+    policy, _, _ = _resolve_versions(metric_id, versions)
+    return policy.manifest_hash()
+
+
+def current_generation_metrics(
+    session: Session,
+    entity_id: str,
+    versions: VersionPair,
+    *,
+    manifests: dict[str, str] | None = None,
+) -> set[str]:
+    """Return metrics whose committed generation covers the entity's current inputs."""
+    fact, filing, quarantine = entity_input_watermarks(session, entity_id)
+    model = MetricGenerationRecord
+    statement = select(model.metric_id, model.policy_manifest_hash).where(
+        model.entity_id == entity_id,
+        model.calculation_version == versions.calculation_version,
+        model.selection_policy_version == versions.selection_policy_version,
+        model.fact_watermark >= fact,
+        model.filing_watermark >= filing,
+        model.quarantine_watermark >= quarantine,
     )
+    return {
+        metric
+        for metric, manifest in session.execute(statement)
+        if manifests is None or manifests.get(metric) == manifest
+    }
 
 
 def build_generation(
@@ -516,8 +531,10 @@ def quarantined_fact_ids():
 def quarantine_fact(session: Session, fact_id: int, reason: str) -> int:
     if not reason.strip():
         raise ValueError("a quarantine reason is required")
-    if session.get(FinancialDataPointRecord, fact_id) is None:
+    fact = session.get(FinancialDataPointRecord, fact_id)
+    if fact is None:
         raise LookupError(f"financial_data.id={fact_id} does not exist")
+    acquire_entity_write_lock(session, fact.entity_id)
     record = FactQuarantineRecord(fact_id=fact_id, reason=reason)
     session.add(record)
     session.flush()

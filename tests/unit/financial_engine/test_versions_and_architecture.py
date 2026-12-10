@@ -103,6 +103,9 @@ ALLOWED_RESULT_MODEL_USERS = {
     SRC / "financial_engine" / "results_store.py",
     SRC / "db" / "models" / "metric_result.py",
     SRC / "db" / "models" / "__init__.py",
+    # Refresh history projects stored results only. Route tests enforce the
+    # read-only contract and reject calls to the result builder.
+    SRC / "updates" / "reads.py",
 }
 
 

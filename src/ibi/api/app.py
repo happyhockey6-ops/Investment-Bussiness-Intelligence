@@ -17,13 +17,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ibi.api import render
+from ibi.api import render, updates_page
 from ibi.api.directory import Company, Directory
 from ibi.core.types import ConflictingEvidence, Unknown
 from ibi.data_engine.sec_edgar.fixed_universe import FixedUniverseEntity
 from ibi.db.base import get_session_factory
 from ibi.financial_engine.resolver import canonical_decimal
 from ibi.research.fundamentals import LINE_ITEMS, Fundamentals, annual_fundamentals
+from ibi.updates.reads import load_run, load_runs
 
 SessionFactory = Callable[[], Session]
 
@@ -225,5 +226,18 @@ def create_app(session_factory: SessionFactory | None = None) -> FastAPI:
             return HTMLResponse(
                 render.company_page(entity, fundamentals, listing_snapshot=answer.snapshot)
             )
+
+    @app.get("/whats-new", response_class=HTMLResponse, include_in_schema=False)
+    def updates() -> HTMLResponse:
+        with session() as s:
+            return HTMLResponse(updates_page.page(load_runs(s)))
+
+    @app.get("/whats-new/runs/{run_id:int}", response_class=HTMLResponse, include_in_schema=False)
+    def update_run(run_id: int) -> HTMLResponse:
+        with session() as s:
+            run = load_run(s, run_id)
+        if run is None:
+            return HTMLResponse(updates_page.not_found(), status_code=404)
+        return HTMLResponse(updates_page.page([run], detail=True))
 
     return app

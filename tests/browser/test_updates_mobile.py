@@ -29,6 +29,13 @@ def test_updates_at_390(engine, harness, complete_run, theme):
     harness.failures[1, "submissions"] = (429, "60")
     assert harness.run() == 1
     incomplete_id = audit(engine)[0].id
+    harness.failures.clear()
+    for cik in range(2, 7):
+        assert harness.add(cik) == 0
+    assets = harness.bodies[1]["companyfacts"]["facts"]["us-gaap"]["Assets"]["units"]["USD"]
+    assets.append(dict(assets[0], accn="0000000001-24-000099"))
+    assert harness.run() == 0
+    paginated_id = audit(engine)[0].id
     app = create_app(sessionmaker(bind=engine))
     with socket.socket() as listener, sync_playwright() as pw:
         listener.bind(("127.0.0.1", 0))
@@ -104,6 +111,25 @@ def test_updates_at_390(engine, harness, complete_run, theme):
             )
             assert page.evaluate("document.documentElement.scrollWidth") == 390
             page.screenshot(path=SHOTS / f"complete-evidence-{theme}-390x844.png")
+            page.goto(origin + f"/whats-new/runs/{paginated_id}")
+            expect(page.get_by_role("heading", name="Company index")).to_be_visible()
+            expect(page.get_by_text("Page 1 of 2", exact=True)).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth") == 390
+            page.screenshot(path=SHOTS / f"paginated-run-{theme}-390x844.png")
+            entry = page.locator(".company-index a[href='?page=2#c-6']")
+            entry.tap()
+            expect(page).to_have_url(origin + f"/whats-new/runs/{paginated_id}?page=2#c-6")
+            expect(page.get_by_text("Page 2 of 2", exact=True)).to_be_attached()
+            card = page.locator("article#c-6")
+            expect(card.get_by_role("link", name="C6 · Company 6")).to_be_in_viewport()
+            assert card.evaluate(
+                """element => {
+                    const box = element.getBoundingClientRect();
+                    return box.top >= 0
+                        && element.contains(document.elementFromPoint(box.left + 18, box.top + 18));
+                }"""
+            )
+            assert page.evaluate("document.documentElement.scrollWidth") == 390
             assert not external
             browser.close()
         finally:

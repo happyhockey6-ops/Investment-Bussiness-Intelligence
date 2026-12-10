@@ -233,11 +233,18 @@ def create_app(session_factory: SessionFactory | None = None) -> FastAPI:
             return HTMLResponse(updates_page.page(load_runs(s)))
 
     @app.get("/whats-new/runs/{run_id:int}", response_class=HTMLResponse, include_in_schema=False)
-    def update_run(run_id: int) -> HTMLResponse:
+    def update_run(run_id: int, page: str = "1") -> HTMLResponse:
+        try:
+            number = int(page) if page.isascii() and page.isdecimal() else 0
+        except ValueError:
+            number = 0
+        if number < 1:
+            return HTMLResponse(updates_page.not_found(), status_code=404)
         with session() as s:
             run = load_run(s, run_id)
-        if run is None:
+        body = updates_page.run_page(run, number) if run is not None else None
+        if body is None:
             return HTMLResponse(updates_page.not_found(), status_code=404)
-        return HTMLResponse(updates_page.page([run], detail=True))
+        return HTMLResponse(body)
 
     return app

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from ibi.api import updates_page
 from ibi.api.app import create_app
 from ibi.core.formatting import _exact_value
 from ibi.data_engine.sec_edgar import client, refresh
@@ -22,6 +23,7 @@ from ibi.db.models import (
 )
 from ibi.financial_engine import results_store
 from ibi.updates import reads
+from tests.integration.test_sec_edgar_ingestion import _load
 from tests.integration.test_sec_refresh import add_unrelated_fact, audit
 from tests.integration.test_sec_refresh import harness as harness
 from tests.integration.test_security_listings import database as database
@@ -250,7 +252,7 @@ class Links(HTMLParser):
         for field in ("href", "src"):
             if field in attrs:
                 value = attrs[field]
-                if not value.startswith("/"):
+                if not value.startswith(("/", "?")):
                     assert urlsplit(value).scheme == "https"
                     assert urlsplit(value).netloc == "www.sec.gov"
 
@@ -398,3 +400,133 @@ def test_partial_run_shows_actual_outcome_and_failed_ticker(engine, harness):
         assert "Complete</span> · partial" in html
         assert "Audit history complete — 1 company did not refresh successfully: C2" in html
         assert " · succeeded" not in html
+
+
+@pytest.fixture
+def aapl_universe(harness):
+    """Use the AAPL snapshots for six synthetic CIKs with distinct accessions."""
+    for cik in range(1, 7):
+        assert harness.add(cik) == 0
+        submissions = _load("aapl_submissions.json")
+        companyfacts = _load("aapl_companyfacts.json")
+        recent = submissions["filings"]["recent"]
+        entries = [
+            row
+            for tags in companyfacts["facts"].values()
+            for tag in tags.values()
+            for unit in tag["units"].values()
+            for row in unit
+        ]
+        accessions = sorted(set(recent["accessionNumber"]) | {row["accn"] for row in entries})
+        remapped = {
+            accession: f"{cik:010d}-{accession.split('-')[1]}-{number:06d}"
+            for number, accession in enumerate(accessions, start=1)
+        }
+        recent["accessionNumber"] = [remapped[a] for a in recent["accessionNumber"]]
+        for row in entries:
+            row["accn"] = remapped[row["accn"]]
+        harness.bodies[cik] = {"submissions": submissions, "companyfacts": companyfacts}
+    return harness
+
+
+def _counts(company):
+    return (
+        f"{len(company.filings)} filings · {len(company.key_facts)} key facts · "
+        f"{len(company.metrics)} calculations"
+    )
+
+
+def test_company_card_budget_and_pagination(engine, aapl_universe, monkeypatch):
+    monkeypatch.setattr(updates_page, "LIST_CARD_BUDGET", 2)
+    monkeypatch.setattr(updates_page, "DETAIL_PAGE_SIZE", 2)
+    assert aapl_universe.run() == 0
+    run_id = audit(engine)[0].id
+    actual = load(engine, run_id)
+    assert [c.kind for c in actual.companies] == ["changed"] * 6
+    hostile = "Company <img src='https://bad.invalid'>"
+    with Session(engine) as session, session.begin():
+        session.get(TrackedCompanyRecord, 6).name = hostile
+    app = TestClient(create_app(sessionmaker(bind=engine)))
+    listing = app.get("/whats-new").text
+    assert listing.count("<article class=item") == 2
+    assert listing.count("View run details</a>") == 1
+    for company in actual.companies[2:]:
+        assert f"C{company.ref.cik} · Changed · {_counts(company)}" in listing
+    assert hostile not in listing and "Company &lt;img" in listing
+    Links().feed(listing)
+
+    found = []
+    for number in range(1, 4):
+        response = app.get(f"/whats-new/runs/{run_id}?page={number}&ignore=yes")
+        assert response.status_code == 200
+        html = response.text
+        assert f"Page {number} of 3" in html
+        assert html.count("<article class=item") == 2
+        assert ("Previous page" in html) == (number > 1)
+        assert ("Next page" in html) == (number < 3)
+        index = html.split("<ul class=company-index>")[1].split("</ul>")[0]
+        assert index.count("<li>") == 6
+        assert hostile not in index and "Company &lt;img" in index
+        for company in actual.companies:
+            cik = company.ref.cik
+            assert f"?page={(cik - 1) // 2 + 1}#c-{cik}" in index
+            assert _counts(company) in index
+            if f"<article class=item id='c-{cik}'>" in html:
+                found.append(cik)
+        Links().feed(html)
+    assert found == list(range(1, 7))
+    for invalid in ("4", "0", "x", "-1", "1.5"):
+        response = app.get(f"/whats-new/runs/{run_id}?page={invalid}")
+        assert response.status_code == 404 and "Refresh run not found" in response.text
+
+
+def test_page_limits_keep_incomplete_warnings(engine, aapl_universe, monkeypatch):
+    monkeypatch.setattr(updates_page, "LIST_CARD_BUDGET", 2)
+    monkeypatch.setattr(updates_page, "DETAIL_PAGE_SIZE", 2)
+    aapl_universe.failures[6, "submissions"] = (429, "60")
+    assert aapl_universe.run() == 1
+    run_id = audit(engine)[0].id
+    app = TestClient(create_app(sessionmaker(bind=engine)))
+    urls = ["/whats-new"] + [f"/whats-new/runs/{run_id}?page={n}" for n in range(1, 4)]
+    for url in urls:
+        response = app.get(url)
+        assert response.status_code == 200
+        assert "Incomplete refresh history" in response.text
+        assert "Affected companies · C6" in response.text
+        assert "C6 · Failed · rate_limited" in response.text
+        assert "C6 · Failed · 0 filings" not in response.text
+
+
+def test_page_budget_bounds_multiple_real_runs(engine, aapl_universe):
+    runs = []
+    for refresh_number in range(3):
+        if refresh_number:
+            for cik in range(1, 7):
+                assets = aapl_universe.bodies[cik]["companyfacts"]["facts"]["us-gaap"]["Assets"]
+                facts = assets["units"]["USD"]
+                facts.extend(
+                    dict(row, accn=f"{cik:010d}-27-{refresh_number * 100 + n:06d}")
+                    for n, row in enumerate(facts[:12])
+                )
+        assert aapl_universe.run() == 0
+        run_id = audit(engine)[0].id
+        assert [company.kind for company in load(engine, run_id).companies] == ["changed"] * 6
+        runs.append(run_id)
+    app = TestClient(create_app(sessionmaker(bind=engine)))
+    listing = app.get("/whats-new").text
+    assert listing.count("<article class=item") == updates_page.LIST_CARD_BUDGET
+    assert listing.count("class='hero feed-run'") == 3
+    assert listing.count("<details>") <= updates_page.LIST_CARD_BUDGET * 15
+    for run_id in runs:
+        for number in (1, 2):
+            response = app.get(f"/whats-new/runs/{run_id}?page={number}")
+            assert response.status_code == 200 and len(response.content) < 1_000_000
+            assert response.text.count("<details>") <= updates_page.DETAIL_PAGE_SIZE * 145
+
+
+def test_empty_run_has_exactly_one_page(engine, harness):
+    assert harness.run() == 0
+    run_id = audit(engine)[0].id
+    app = TestClient(create_app(sessionmaker(bind=engine)))
+    assert "Page 1 of 1" in app.get(f"/whats-new/runs/{run_id}").text
+    assert app.get(f"/whats-new/runs/{run_id}?page=2").status_code == 404

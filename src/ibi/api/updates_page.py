@@ -3,11 +3,15 @@
 import re
 from datetime import UTC
 from html import escape
+from itertools import islice
 
 from ibi.api.render import _fields, _page, _sec_link
 from ibi.core.formatting import _exact_value, _period, _utc
 from ibi.research.fundamentals import FiscalYear, filing_url
 from ibi.updates.model import CompanyUpdate, RunUpdate, summary_facts
+
+LIST_CARD_BUDGET = 12
+DETAIL_PAGE_SIZE = 5
 
 _STYLE = """
 .feed-intro{margin-bottom:16px}.feed-run{margin:12px 0 20px}
@@ -19,6 +23,10 @@ padding:12px;margin:10px 0;border-radius:6px}
 .feed-run summary{border-top:1px solid var(--line);-webkit-tap-highlight-color:transparent}
 .feed-run .period{display:block;color:var(--muted);font-size:.9rem}
 .feed-run .number{display:block}
+.feed-run .item[id],.feed-run .unchanged-ticker{scroll-margin-top:16px}
+.feed-run .company-index{padding:0;list-style:none}
+.feed-run .company-index a{display:flex;width:100%}
+.feed-run .pager{position:static}
 """
 _GROUPS = (
     ("changed", "Changed"),
@@ -128,10 +136,11 @@ def _metric(metric):
     )
 
 
-def _company(company: CompanyUpdate, run_id: int, *, detail: bool) -> str:
+def _company(company: CompanyUpdate, run_id: int, *, detail: bool, show_detail_link: bool) -> str:
     ref = company.ref
+    anchor = f" id='c-{ref.cik}'" if detail else ""
     content = [
-        f"<article class=item><h4><a href='/companies/{ref.cik}'>"
+        f"<article class=item{anchor}><h4><a href='/companies/{ref.cik}'>"
         f"{_text(ref.ticker or ref.entity_id)} · {_text(ref.name)}</a></h4>"
     ]
     if company.kind == "inconsistent":
@@ -174,7 +183,7 @@ def _company(company: CompanyUpdate, run_id: int, *, detail: bool) -> str:
         content.append(f"<p>+{', '.join(omitted)}</p>")
         if detail:
             content.append(f"<a href='/companies/{ref.cik}'>Full history on the company page</a>")
-        else:
+        elif show_detail_link:
             content.append(f"<a href='/whats-new/runs/{run_id}'>View run details</a>")
     if company.other_fact_count:
         content.append(f"<p>Additional financial facts: {company.other_fact_count:,}</p>")
@@ -190,7 +199,31 @@ def _run_time(value):
     return utc.strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _run(run: RunUpdate, detail: bool) -> str:
+def _groups(run):
+    for kind, label in _GROUPS:
+        yield kind, label, [c for c in run.companies if c.kind == kind]
+
+
+def _has_card(company):
+    return company.kind != "unchanged" or company.metrics or company.metrics_status == "failed"
+
+
+def _compact(company, label):
+    ref = company.ref
+    label_text = f"{_text(ref.ticker or ref.entity_id)} · {label}"
+    if company.kind in {"inconsistent", "failed", "interrupted"}:
+        return (
+            f"{label_text} · {_text(company.error_category)}"
+            if company.error_category
+            else label_text
+        )
+    return (
+        f"{label_text} · {len(company.filings)} filings · "
+        f"{len(company.key_facts)} key facts · {len(company.metrics)} calculations"
+    )
+
+
+def _run(run: RunUpdate, visible: set[int], *, detail: bool, navigation: str = "") -> str:
     heading = f"Refresh #{run.run_id}"
     if not detail:
         heading = f"<a href='/whats-new/runs/{run.run_id}'>{heading}</a>"
@@ -217,34 +250,87 @@ def _run(run: RunUpdate, detail: bool) -> str:
             f"<aside class=banner>Audit history complete — {len(run.affected)} "
             f"{noun} did not refresh successfully: {affected}</aside>"
         )
-    for kind, label in _GROUPS:
-        companies = [company for company in run.companies if company.kind == kind]
-        if companies:
-            content.append(f"<section><h3>{label}</h3>")
-            if kind == "unchanged":
-                tickers = (_text(c.ref.ticker or c.ref.entity_id) for c in companies)
-                content.append(f"<p>{', '.join(tickers)}</p>")
-                for company in companies:
-                    if company.metrics or company.metrics_status == "failed":
-                        content.append(_company(company, run.run_id, detail=detail))
-            else:
-                content.extend(
-                    _company(company, run.run_id, detail=detail) for company in companies
+    content.append(navigation)
+    has_compact = not detail and any(
+        _has_card(c) and c.item_id not in visible for c in run.companies
+    )
+    for kind, label, companies in _groups(run):
+        cards = [c for c in companies if c.item_id in visible]
+        compact = [c for c in companies if _has_card(c) and c.item_id not in visible]
+        if not (cards or (compact and not detail) or (kind == "unchanged" and companies)):
+            continue
+        content.append(f"<section><h3>{label}</h3>")
+        if kind == "unchanged":
+            tickers = []
+            for company in companies:
+                ref = company.ref
+                anchor = f" id='c-{ref.cik}'" if detail and not _has_card(company) else ""
+                tickers.append(
+                    f"<span class=unchanged-ticker{anchor}>"
+                    f"{_text(ref.ticker or ref.entity_id)}</span>"
                 )
-            content.append("</section>")
+            content.append(f"<p>{', '.join(tickers)}</p>")
+        content.extend(
+            _company(c, run.run_id, detail=detail, show_detail_link=not has_compact) for c in cards
+        )
+        if not detail and compact:
+            content.append("<ul class=compact-companies>")
+            content.extend(
+                f"<li title='{_text(c.ref.name)}'>{_compact(c, label)}</li>" for c in compact
+            )
+            content.append("</ul>")
+        content.append("</section>")
+    if has_compact:
+        content.append(f"<a href='/whats-new/runs/{run.run_id}'>View run details</a>")
     return "".join(content) + "</article>"
 
 
-def page(runs: list[RunUpdate], *, detail: bool = False) -> str:
+def _shell(body):
     return _page(
         "What’s New",
-        (
-            "<div class=feed-intro><h1>What’s New</h1>"
-            f"<p class=muted>{_NOTICE}</p></div>"
-            + ("<a href='/whats-new'>All refreshes</a>" if detail else "")
-            + ("".join(_run(run, detail) for run in runs) or "<p>No refresh runs yet.</p>")
-        ),
+        f"<div class=feed-intro><h1>What’s New</h1><p class=muted>{_NOTICE}</p></div>{body}",
         style=_STYLE,
+    )
+
+
+def page(runs: list[RunUpdate]) -> str:
+    cards = (
+        c for run in runs for _, _, companies in _groups(run) for c in companies if _has_card(c)
+    )
+    visible = {c.item_id for c in islice(cards, LIST_CARD_BUDGET)}
+    return _shell(
+        "".join(_run(run, visible, detail=False) for run in runs) or "<p>No refresh runs yet.</p>"
+    )
+
+
+def run_page(run: RunUpdate, number: int) -> str | None:
+    grouped = [(c, label) for _, label, companies in _groups(run) for c in companies]
+    cards = [c for c, _ in grouped if _has_card(c)]
+    pages = max(1, (len(cards) + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE)
+    if not 1 <= number <= pages:
+        return None
+
+    destinations = {c.item_id: i // DETAIL_PAGE_SIZE + 1 for i, c in enumerate(cards)}
+    visible = {item_id for item_id, page in destinations.items() if page == number}
+    nav = ["<nav class=pager aria-label='Run pages'>"]
+    if number > 1:
+        nav.append(f"<a href='?page={number - 1}'>Previous page</a>")
+    if number < pages:
+        nav.append(f"<a href='?page={number + 1}'>Next page</a>")
+    nav.append("</nav>")
+    index = "".join(
+        f"<li><a href='?page={destinations.get(c.item_id, 1)}#c-{c.ref.cik}'"
+        f" title='{_text(c.ref.name)}'>{_compact(c, label)}</a></li>"
+        for c, label in grouped
+    )
+    navigation = (
+        f"<p>Page {number} of {pages}</p>"
+        + ("".join(nav) if pages > 1 else "")
+        + f"<section><h3>Company index</h3><ul class=company-index>{index}</ul></section>"
+    )
+    return _shell(
+        "<a href='/whats-new'>All refreshes</a>"
+        + _run(run, visible, detail=True, navigation=navigation)
     )
 
 

@@ -3,7 +3,7 @@
 from collections import defaultdict
 from collections.abc import Collection
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from ibi.data_engine.sec_edgar.refresh import refresh_run_complete
@@ -101,7 +101,13 @@ def _metric_views(session, run_id):
             & (result.entity_id == item.entity_id),
         )
         .where(item.run_id == run_id, check.outcome == "created", result.metric_id.in_(_METRICS))
-        .order_by(result.metric_id, result.period_end_date.desc(), result.effective_from, result.id)
+        .order_by(
+            result.period_end_date.desc(),
+            result.metric_id,
+            result.generation_id,
+            result.effective_from,
+            result.id,
+        )
     ):
         grouped[item_id].append(
             MetricChange(
@@ -122,7 +128,32 @@ def _metric_views(session, run_id):
     return grouped
 
 
-def _company(session, item, ref, sources, filings_by_source, metrics):
+def _zero_write_mismatches(session, rows):
+    items = [
+        row for row, _ in rows if _committed(row) and row.facts_written + row.filings_written == 0
+    ]
+    inconsistent = set()
+    for model, endpoint in (
+        (FinancialDataPointRecord, "companyfacts"),
+        (FilingRecord, "submissions"),
+    ):
+        links = defaultdict(set)
+        for item in items:
+            document = getattr(item, f"{endpoint}_source_document_id")
+            if document is not None and getattr(item, f"{endpoint}_disposition") in _ARCHIVED:
+                links[document, item.entity_id].add(item.id)
+        if links:
+            key = (model.source_document_id, model.entity_id)
+            counts = session.execute(
+                select(*key, func.count()).where(tuple_(*key).in_(list(links))).group_by(*key)
+            )
+            for document, entity, count in counts:
+                if count:
+                    inconsistent.update(links[document, entity])
+    return inconsistent
+
+
+def _company(session, item, ref, sources, filings_by_source, metrics, zero_write_mismatches):
     filings, facts, other, large = (), (), 0, False
     submissions = sources.get(item.submissions_source_document_id)
     companyfacts = sources.get(item.companyfacts_source_document_id)
@@ -178,6 +209,8 @@ def _company(session, item, ref, sources, filings_by_source, metrics):
             )
             other = item.facts_written - len(facts)
             large = item.facts_written > FACT_LIMIT
+    elif item.id in zero_write_mismatches:
+        kind = "inconsistent"
     else:
         kind = (
             "no_new_data"
@@ -236,6 +269,7 @@ def _load(session, run, ciks):
         session, [r for r, _ in rows if _committed(r) and (r.facts_written + r.filings_written > 0)]
     )
     metrics = _metric_views(session, run.id)
+    zero_write_mismatches = _zero_write_mismatches(session, rows)
     companies = tuple(
         _company(
             session,
@@ -244,6 +278,7 @@ def _load(session, run, ciks):
             sources,
             filings,
             metrics,
+            zero_write_mismatches,
         )
         for row, name in rows
     )

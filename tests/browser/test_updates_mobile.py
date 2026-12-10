@@ -62,13 +62,15 @@ def test_updates_at_390(engine, harness, complete_run, theme):
             page.goto(origin + "/whats-new")
             expect(page.get_by_role("heading", name="What’s New")).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth") == 390
+            assert page.get_by_role("link", name="What’s New").bounding_box()["height"] >= 44
             page.get_by_role("link", name=f"Refresh #{incomplete_id}").tap()
             expect(page.get_by_text("Incomplete refresh history")).to_be_visible()
+            expect(page.get_by_text("Incomplete · failed", exact=True)).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth") == 390
             page.screenshot(path=SHOTS / f"incomplete-{theme}-390x844.png")
 
             page.goto(origin + f"/whats-new/runs/{complete_run}")
-            expect(page.get_by_text("Complete", exact=True)).to_be_visible()
+            expect(page.get_by_text("Complete · succeeded", exact=True)).to_be_visible()
             disclosure = page.locator("summary").filter(has_text="12,345.125 USD")
             expect(disclosure.get_by_text("Fiscal year 2023-01-01 to 2023-12-31")).to_be_visible()
             heading = page.get_by_role("heading", name="Key financial facts")

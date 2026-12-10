@@ -1,12 +1,13 @@
 """Server-render the SEC refresh feed using the research page's HTML shell."""
 
 import re
+from datetime import UTC
 from html import escape
 
 from ibi.api.render import _fields, _page, _sec_link
 from ibi.core.formatting import _exact_value, _period, _utc
 from ibi.research.fundamentals import FiscalYear, filing_url
-from ibi.updates.model import CompanyUpdate, RunUpdate
+from ibi.updates.model import CompanyUpdate, RunUpdate, summary_facts
 
 _STYLE = """
 .feed-intro{margin-bottom:16px}.feed-run{margin:12px 0 20px}
@@ -127,31 +128,66 @@ def _metric(metric):
     )
 
 
-def _company(company: CompanyUpdate) -> str:
+def _company(company: CompanyUpdate, run_id: int, *, detail: bool) -> str:
     ref = company.ref
     content = [
         f"<article class=item><h4><a href='/companies/{ref.cik}'>"
         f"{_text(ref.ticker or ref.entity_id)} · {_text(ref.name)}</a></h4>"
     ]
     if company.kind == "inconsistent":
-        content.append("<p>Evidence does not match the audit record</p>")
+        content.append("<p>Evidence does not match the audit record.</p>")
     if company.metrics_status == "failed":
         content.append("<p>Metric calculation failed</p>")
     if company.error_category or company.error_summary:
         content.append(f"<p>{_text(company.error_category)} · {_text(company.error_summary)}</p>")
-    for heading, rows, format_row in (
-        ("New filings", company.filings, lambda row: _filing(company, row)),
-        ("Key financial facts", company.key_facts, lambda row: _fact(company, row)),
-        ("Derived metrics", company.metrics, _metric),
+    filing_cap, fact_cap, metric_cap = (25, 60, 60) if detail else (3, 6, 6)
+    omitted = []
+    for heading, noun, displayed, remaining, format_row in (
+        (
+            "New filings",
+            "filings",
+            company.filings[:filing_cap],
+            len(company.filings) - filing_cap,
+            lambda row: _filing(company, row),
+        ),
+        (
+            "Key financial facts",
+            "key facts",
+            summary_facts(company, fact_cap),
+            len(company.key_facts) - fact_cap,
+            lambda row: _fact(company, row),
+        ),
+        (
+            "Derived metrics",
+            "calculations",
+            company.metrics[:metric_cap],
+            len(company.metrics) - metric_cap,
+            _metric,
+        ),
     ):
-        if rows:
+        if displayed:
             content.append(f"<h5>{heading}</h5>")
-            content.extend(format_row(row) for row in rows)
+            content.extend(format_row(row) for row in displayed)
+        if remaining > 0:
+            omitted.append(f"{remaining:,} more {noun}")
+    if omitted:
+        content.append(f"<p>+{', '.join(omitted)}</p>")
+        if detail:
+            content.append(f"<a href='/companies/{ref.cik}'>Full history on the company page</a>")
+        else:
+            content.append(f"<a href='/whats-new/runs/{run_id}'>View run details</a>")
     if company.other_fact_count:
         content.append(f"<p>Additional financial facts: {company.other_fact_count:,}</p>")
     if company.large_update:
         content.append("<p>Large update. At most 2,000 fact rows were loaded.</p>")
     return "".join(content) + "</article>"
+
+
+def _run_time(value):
+    if value is None:
+        return "—"
+    utc = value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    return utc.strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _run(run: RunUpdate, detail: bool) -> str:
@@ -160,14 +196,14 @@ def _run(run: RunUpdate, detail: bool) -> str:
         heading = f"<a href='/whats-new/runs/{run.run_id}'>{heading}</a>"
     content = [
         f"<article class='hero feed-run'><h2>{heading}</h2>"
-        f"<p><span class=badge>{_STATE[run.completeness]}</span> · {_text(run.trigger)}</p>"
-        f"<p>Started {_utc(run.started_at)}<br>Finished "
-        f"{_utc(run.finished_at) if run.finished_at else '—'}</p>"
+        f"<p><span class=badge>{_STATE[run.completeness]}</span> · {_text(run.status)}</p>"
+        f"<p>Trigger · {_text(run.trigger)}</p>"
+        f"<p>Started {_run_time(run.started_at)}<br>Finished {_run_time(run.finished_at)}</p>"
         f"<p>planned {run.companies_planned} · reported {run.companies_total}</p>"
     ]
+    affected = ", ".join(_text(ref.ticker or ref.entity_id) for ref in run.affected)
     if run.completeness != "complete":
         reasons = "".join(f"<li>{_text(reason)}</li>" for reason in run.incomplete_reasons)
-        affected = ", ".join(_text(ref.ticker or ref.entity_id) for ref in run.affected)
         content.append(
             f"<aside class=banner><strong>{_STATE[run.completeness]} refresh history</strong>"
             f"<ul>{reasons}</ul>"
@@ -175,6 +211,12 @@ def _run(run: RunUpdate, detail: bool) -> str:
         if affected:
             content.append(f"<p>Affected companies · {affected}</p>")
         content.append("</aside>")
+    elif run.affected:
+        noun = "company" if len(run.affected) == 1 else "companies"
+        content.append(
+            f"<aside class=banner>Audit history complete — {len(run.affected)} "
+            f"{noun} did not refresh successfully: {affected}</aside>"
+        )
     for kind, label in _GROUPS:
         companies = [company for company in run.companies if company.kind == kind]
         if companies:
@@ -184,9 +226,11 @@ def _run(run: RunUpdate, detail: bool) -> str:
                 content.append(f"<p>{', '.join(tickers)}</p>")
                 for company in companies:
                     if company.metrics or company.metrics_status == "failed":
-                        content.append(_company(company))
+                        content.append(_company(company, run.run_id, detail=detail))
             else:
-                content.extend(_company(company) for company in companies)
+                content.extend(
+                    _company(company, run.run_id, detail=detail) for company in companies
+                )
             content.append("</section>")
     return "".join(content) + "</article>"
 

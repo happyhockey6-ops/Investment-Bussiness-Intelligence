@@ -225,6 +225,23 @@ def test_bounded_queries_and_cap(engine, harness, monkeypatch):
     finally:
         event.remove(engine, "before_cursor_execute", count)
 
+    for n in (1, 2, 3):
+        for document in harness.bodies[n].values():
+            document["fixture_revision"] = 2
+    assert harness.run() == 0
+    run_id = audit(engine)[0].id
+    statements.clear()
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        run = load(engine, run_id)
+        assert run.completeness == "complete"
+        assert [c.kind for c in run.companies] == ["no_new_data"] * 3
+        assert len(statements) <= 8
+        assert len([s for s in statements if "GROUP BY" in s and ".source_document_id" in s]) == 2
+        assert not any("count(*) OVER" in s for s in statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
 
 class Links(HTMLParser):
     def handle_starttag(self, tag, attrs):
@@ -274,3 +291,110 @@ def test_html_security_escaping_and_read_only(engine, complete_run, monkeypatch)
         assert set(statements) <= {"SELECT", "BEGIN", "SET"}
     finally:
         event.remove(engine, "before_cursor_execute", count)
+
+
+def test_large_refresh_html_has_bounded_evidence_panels(engine, harness):
+    assert harness.add(1) == 0
+    body = harness.bodies[1]
+    recent = body["submissions"]["filings"]["recent"]
+    for values in recent.values():
+        values.clear()
+    tags = body["companyfacts"]["facts"]["us-gaap"]
+    for tag in tags.values():
+        tag["units"]["USD"].clear()
+    tags["CostOfRevenue"] = {"units": {"USD": []}}
+    for number, year in enumerate(range(1913, 2024), start=1):
+        accession = f"0000000001-{(year + 1) % 100:02d}-{number:06d}"
+        end, filed = f"{year}-12-31", f"{year + 1}-02-01"
+        entry = {"accn": accession, "end": end, "filed": filed, "form": "10-K"}
+        fields = {
+            "accessionNumber": accession,
+            "filingDate": filed,
+            "form": "10-K",
+            "reportDate": end,
+            "primaryDocument": "test.htm",
+            "items": "",
+            "acceptanceDateTime": f"{filed}T15:00:00Z",
+        }
+        for key, value in fields.items():
+            recent[key].append(value)
+        tags["Assets"]["units"]["USD"].append(dict(entry, val=10))
+        if year != 2023:
+            for tag, value in (("Revenues", 100), ("CostOfRevenue", 50)):
+                tags[tag]["units"]["USD"].append(dict(entry, val=value, start=f"{year}-01-01"))
+    assert harness.run() == 0
+    run_id = audit(engine)[0].id
+    (company,) = load(engine, run_id).companies
+    facts, filings, metrics = len(company.key_facts), len(company.filings), len(company.metrics)
+    assert facts >= 300 and metrics >= 100
+    assert company.key_facts[0].line_label == "Revenue"  # R5 remains statement-first.
+    app = TestClient(create_app(sessionmaker(bind=engine)))
+    for url, fact_cap, filing_cap, metric_cap, link in (
+        ("/whats-new", 6, 3, 6, f"href='/whats-new/runs/{run_id}'>View run details"),
+        (f"/whats-new/runs/{run_id}", 60, 25, 60, "href='/companies/1'>Full history"),
+    ):
+        response = app.get(url)
+        assert response.status_code == 200 and len(response.content) < 200_000
+        html = response.text
+        assert html.count("Reported financial fact") == fact_cap
+        assert html.count("New SEC filing") == filing_cap
+        assert html.count("Stored metric result") == metric_cap
+        assert f"+{filings - filing_cap} more filings, {facts - fact_cap} more key facts" in html
+        assert f"{metrics - metric_cap} more calculations" in html
+        assert link in html
+        first = html.split("<h5>Key financial facts</h5>")[1].split("</summary>", 1)[0]
+        assert "Total assets" in first and "As of 2023-12-31" in first
+
+
+@pytest.mark.parametrize("archived_endpoint", ["both", "submissions", "companyfacts"])
+def test_zero_write_mismatch_fails_closed(engine, complete_run, archived_endpoint):
+    with Session(engine) as session, session.begin():
+        item = session.scalar(
+            select(RefreshItemRecord).where(RefreshItemRecord.run_id == complete_run)
+        )
+        item.facts_written = item.filings_written = 0
+        for endpoint in ("submissions", "companyfacts"):
+            if archived_endpoint not in {"both", endpoint}:
+                setattr(item, f"{endpoint}_disposition", "unchanged")
+        assert refresh.refresh_run_complete(session, complete_run)
+
+    statements = []
+
+    def count(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        run = load(engine, complete_run)
+        grouped = [
+            query for query in statements if "GROUP BY" in query and ".source_document_id" in query
+        ]
+        assert len(grouped) == (2 if archived_endpoint == "both" else 1)
+        assert not any("count(*) OVER" in query for query in statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert run.completeness == "incomplete"
+    (company,) = run.companies
+    assert company.kind == "inconsistent"
+    assert not (company.filings or company.key_facts or company.metrics)
+    app = TestClient(create_app(sessionmaker(bind=engine)))
+    html = app.get("/whats-new").text
+    assert "Evidence does not match the audit record." in html
+    assert "Reported financial fact" not in html and "New SEC filing" not in html
+
+
+def test_partial_run_shows_actual_outcome_and_failed_ticker(engine, harness):
+    for cik in (1, 2):
+        assert harness.add(cik) == 0
+    harness.failures[2, "companyfacts"] = (500, None)
+    assert harness.run() == 1
+    run_id = audit(engine)[0].id
+    run = load(engine, run_id)
+    assert (run.completeness, run.status) == ("complete", "partial")
+    assert [c.ticker for c in run.affected] == ["C2"]
+    app = TestClient(create_app(sessionmaker(bind=engine)))
+    for url in ("/whats-new", f"/whats-new/runs/{run_id}"):
+        html = app.get(url).text
+        assert "Complete</span> · partial" in html
+        assert "Audit history complete — 1 company did not refresh successfully: C2" in html
+        assert " · succeeded" not in html

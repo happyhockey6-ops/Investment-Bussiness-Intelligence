@@ -5,6 +5,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
+from ibi.research.fundamentals import LINE_ITEMS
+
 
 @dataclass(frozen=True, slots=True)
 class CompanyRef:
@@ -100,3 +102,21 @@ class RunUpdate:
     incomplete_reasons: tuple[str, ...]
     affected: tuple[CompanyRef, ...]
     companies: tuple[CompanyUpdate, ...]
+
+
+def summary_facts(company: CompanyUpdate, n: int) -> tuple[FactChange, ...]:
+    """Return the newest key facts with statement order breaking date ties."""
+    ranks: dict[str, int] = {}
+    for rank, line in enumerate(LINE_ITEMS):
+        for tag in line.tags:
+            ranks.setdefault(tag, rank)
+    return tuple(
+        sorted(
+            company.key_facts,
+            key=lambda fact: (
+                -fact.period_end_date.toordinal(),
+                ranks.get(fact.metric_id, len(LINE_ITEMS)),
+                fact.fact_id,
+            ),
+        )[: max(0, n)]
+    )

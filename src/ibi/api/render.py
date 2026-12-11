@@ -7,11 +7,11 @@ came from; restated and conflicting values are marked, never hidden.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import UTC
 from decimal import Decimal
 from html import escape
 
 from ibi.api.directory import Company, ListingsSnapshot
+from ibi.core.formatting import _exact_value, _period, _utc
 from ibi.core.types import ConflictingEvidence
 from ibi.data_engine.sec_edgar.fixed_universe import FixedUniverseEntity
 from ibi.research.fundamentals import (
@@ -39,8 +39,9 @@ font:16px/1.5 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere}
 main,.bar{max-width:1100px;margin:auto;padding:16px}main{padding-bottom:48px}
 header{background:var(--card);border-bottom:1px solid var(--line)}
 .bar,form{display:flex;gap:8px;align-items:center}.bar{padding-block:8px;justify-content:space-between}
-.bar form{max-width:17rem;min-width:0}.brand,h1,h2{font-family:Georgia,serif}
-.brand{font-size:1.45rem;font-weight:bold;text-decoration:none;color:var(--fg)}
+.updates-link{flex:none;font-size:.9rem}.bar form{max-width:17rem;min-width:0}
+.brand,h1,h2{font-family:Georgia,serif}
+.brand{flex:none;white-space:nowrap;font-size:1.45rem;font-weight:bold;text-decoration:none;color:var(--fg)}
 input,button{font:inherit;min-height:44px;border-radius:7px;padding:6px 11px}
 input{flex:1;min-width:44px;width:100%;background:var(--bg);color:var(--fg);
 border:1px solid var(--line)}
@@ -85,13 +86,14 @@ dt{font-size:.82rem}dd{margin:0 0 6px;font-variant-numeric:tabular-nums}
 """
 
 
-def _page(title: str, body: str) -> str:
+def _page(title: str, body: str, *, style: str = "") -> str:
     return (
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         "<meta name=robots content='noindex,nofollow'>"
-        f"<title>{escape(title)}</title><style>{_STYLE}</style></head>"
+        f"<title>{escape(title)}</title><style>{_STYLE}{style}</style></head>"
         "<body><header><div class=bar><a class=brand href='/'>Trusty</a>"
+        "<a class=updates-link href='/whats-new'>What’s New</a>"
         "<form action='/' role=search><input name=q aria-label='Search directory' "
         "placeholder='Find a company'><button>Go</button></form></div></header>"
         f"<main>{body}</main></body></html>"
@@ -245,24 +247,11 @@ def format_value(value: Decimal, unit: str) -> str:
     return f"{millions:,.0f}" if abs(millions) >= 10 else f"{millions:,.1f}"
 
 
-def _exact_value(value: Decimal) -> str:
-    if value.is_zero():
-        return "0"
-    whole, _, fraction = format(value, ",f").partition(".")
-    fraction = fraction.rstrip("0")
-    return f"{whole}.{fraction}" if fraction else whole
-
-
 def _sec_link(url, label):
     text = escape(label)
     if not url or not url.startswith("https://www.sec.gov/"):
         return text
     return f"<a href='{escape(url, quote=True)}' target=_blank rel=noreferrer>{text}</a>"
-
-
-def _utc(value):
-    utc = value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
-    return utc.isoformat(sep=" ").replace("+00:00", " UTC")
 
 
 def _fields(role, fields):
@@ -312,13 +301,6 @@ _STATUS = {
 
 def _reason(cell):
     return "".join(f"<p>{escape(text)}</p>" for text in (cell.reason_code, cell.detail) if text)
-
-
-def _period(year: FiscalYear | None, instant: bool = False) -> str:
-    if year is None:
-        return ""
-    text = f"As of {year.end}" if instant else f"Fiscal year {year.start} to {year.end}"
-    return f"<p class=period>{text}</p>"
 
 
 def _value(year, display, status, panel, group):

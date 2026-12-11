@@ -19,6 +19,7 @@ from sqlalchemy import create_engine, inspect
 from ibi.config import get_settings
 from ibi.db.base import Base
 from ibi.db.models import *  # noqa: F401,F403  (populates Base.metadata)
+from tests.integration.test_security_listings import database as database
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,3 +46,16 @@ def test_upgrade_head_creates_every_model_table(temp_sqlite_url: str):
 
     missing = expected_tables - actual_tables
     assert not missing, f"Migration did not create: {missing}"
+
+
+def test_telegram_refresh_receipts_round_trip(database):
+    engine, config, _ = database
+    table = "telegram_refresh_reports"
+    command.check(config)
+    assert inspect(engine).has_table(table)
+    command.downgrade(config, "e36a91d52b74")
+    assert not inspect(engine).has_table(table)
+    assert inspect(engine).has_table("refresh_runs")
+    command.upgrade(config, "head")
+    assert inspect(engine).has_table(table)
+    command.check(config)

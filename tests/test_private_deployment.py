@@ -29,7 +29,7 @@ def test_compose_privacy_and_persistence():
         if name != "app":
             assert not service.get("ports")
         assert ("IBI_SEC_USER_AGENT" in service["environment"]) == (
-            name in {"ingest", "listings", "telegram", "refresh"}
+            name in {"ingest", "listings", "refresh"}
         )
         if name == "universe":
             assert service["profiles"] == ["tools"]
@@ -60,7 +60,7 @@ def test_compose_privacy_and_persistence():
         ]
         if name in {"app", "backup"}:
             assert snapshots == ["snapshots:/var/lib/trusty/raw:ro"]
-        elif name in {"ingest", "listings", "restore", "telegram", "refresh"}:
+        elif name in {"ingest", "listings", "restore", "refresh"}:
             assert snapshots == ["snapshots:/var/lib/trusty/raw"]
         else:
             assert not snapshots

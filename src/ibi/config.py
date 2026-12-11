@@ -111,7 +111,7 @@ class Settings(BaseSettings):
     @field_validator("telegram_watchlist")
     @classmethod
     def validate_watchlist(cls, value):
-        if value is None:
+        if value is None or not value.strip():
             return None
         items = list(dict.fromkeys(i.strip().upper() for i in value.split(",")))
         if not 1 <= len(items) <= 25 or not all(

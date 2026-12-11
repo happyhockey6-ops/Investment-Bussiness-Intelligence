@@ -270,33 +270,30 @@ with the bot to permit delivery. Obtain their positive numeric user/chat ID
 privately from a trusted Telegram client or their own Telegram data export.
 The service accepts no commands and never polls for updates. Keep the token
 and IDs only in the server's mode-0600 .env. Configure the commented Telegram
-settings in deploy/.env.example. Choose one or two distinct private IDs, up
-to 25 exact ticker/CIK entries, an IANA timezone, HH:MM and a 1–30 day
-lookback. The default is 07:30 UTC with a seven-calendar-day window.
+settings in deploy/.env.example. Choose one or two distinct private IDs.
+`IBI_TELEGRAM_WATCHLIST` is optional and limits display to stored tracked
+companies. An empty filter displays all companies in each eligible refresh.
+`IBI_TELEGRAM_LOOKBACK_DAYS` is deprecated and ignored.
 
-Refresh the SEC listings directory as described above. From the reviewed
-checkout, during the approved installation window:
+Telegram reads audited SEC refresh runs and contacts only api.telegram.org.
+A sample schedule is refresh at 06:15 and Telegram at 07:30, both
+America/Bogota. Use `IBI_TELEGRAM_TIMEZONE=America/Bogota` and
+`IBI_TELEGRAM_SEND_AT=07:30`. These are examples only.
 
-```sh
-docker compose build telegram migrate
-docker compose run --rm migrate
-docker compose run --rm telegram run-once --dry-run
-docker compose --profile telegram up -d telegram
-```
+Deployment requires separate owner authorization. First verify a backup and
+restore drill. Then authorize database migrations through `a19e4f683b21`,
+`e36a91d52b74` and `ab6d47c903e1`. Deploy the reviewed build only after
+the upgrade succeeds. Preview it with
+`docker compose run --rm telegram run-once --dry-run`. The preview reads
+history under the maintenance lock and records no receipts.
 
-Dry-run refreshes stored SEC data and metrics under the maintenance lock, then
-prints the preview by slot. It sends nothing and writes no receipts. Allow
-headroom for the additional 768 MiB container. No inbound port is needed.
-The outbound destinations are the existing SEC APIs and api.telegram.org.
-A refresh failure is disclosed even if stored filings can still be reported.
-
-On spring-forward days delivery moves to the next valid local minute; on a
+On spring-forward days delivery moves to the next valid local minute. On a
 repeated time it runs at the first occurrence. A late start catches up today's
-missing recipients. Failed sends can be retried with run-once. Receipts are
-committed only after the entire digest for that recipient succeeds. A partial
-send, lost response or crash before commit can repeat messages. Up to ten parts
-are sent; deferred filings remain eligible within the lookback window.
-The host health check tests all configured recipients for the latest due day.
+missing recipients. The latest due day is checked for all configured recipients.
+Up to 14 undelivered runs carry forward per report, including incomplete runs
+with explicit warnings. A failed send leaves the audit backlog eligible.
+Telegram messages already accepted before a partial failure, lost response,
+or crash can repeat on retry.
 
 To revoke access, stop the service, remove the recipient from .env and recreate
 the service with the profile enabled. To rotate the token, revoke it in BotFather,

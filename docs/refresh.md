@@ -69,9 +69,9 @@ counts record the writes that committed in its financial transaction.
 ## Example systemd configuration
 
 This PR enables no timer. Enabling scheduling, migrating the production
-database, and deploying each require separate owner authorization. Schedule
-refresh only after PR-3 removes Telegram's own SEC refresh, or keep the
-two operations at least one hour apart. Bogotá stays on UTC−5 year-round.
+database, and deploying each require separate owner authorization. For example, schedule refresh at 06:15 and Telegram at 07:30 in
+America/Bogota. Set `IBI_TELEGRAM_TIMEZONE=America/Bogota` for Telegram.
+Bogotá stays on UTC−5 year-round.
 
 Example service `trusty-sec-refresh.service`:
 
@@ -116,5 +116,12 @@ ingestion for affected companies. Review circuit-breaker failures using the
 run abort reason and per-company dispositions. Exit 75 can be retried
 after the current lock holder completes.
 
-In later PR-3, Telegram should read completed `refresh_runs` and
-`refresh_items` for its digest.
+Telegram reads audited refresh history without contacting the SEC. Running
+runs remain eligible after they finish. A per-recipient receipt records
+each terminal run delivered. A full backlog carries forward without an
+expiration date. Incomplete history always carries a warning.
+
+`IBI_TELEGRAM_WATCHLIST` optionally filters displayed tracked companies.
+`IBI_TELEGRAM_LOOKBACK_DAYS` is deprecated and ignored. Deployment requires
+separate owner approval for a verified backup, migrations `a19e4f683b21`,
+`e36a91d52b74` and `ab6d47c903e1`, and deployment of the reviewed build.

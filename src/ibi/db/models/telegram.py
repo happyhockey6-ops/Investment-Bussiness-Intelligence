@@ -1,6 +1,15 @@
 from datetime import date, datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Index, String, UniqueConstraint, text
+from sqlalchemy import (
+    CHAR,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ibi.db.base import Base
@@ -44,3 +53,21 @@ class TelegramRun(Recipient, Base):
     error_category: Mapped[str | None] = mapped_column(String(32))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TelegramRefreshReport(Recipient, Base):
+    __tablename__ = "telegram_refresh_reports"
+    __table_args__ = (
+        CheckConstraint("recipient_slot IN (1,2)", name="ck_refresh_report_slot"),
+        CheckConstraint(
+            "reported_completeness IN ('complete','incomplete')",
+            name="ck_refresh_report_completeness",
+        ),
+        UniqueConstraint("chat_fingerprint", "refresh_run_id", name="uq_refresh_report_recipient"),
+    )
+    chat_fingerprint: Mapped[str] = mapped_column(CHAR(64))
+    refresh_run_id: Mapped[int] = mapped_column(ForeignKey("refresh_runs.id"), index=True)
+    telegram_run_id: Mapped[int] = mapped_column(ForeignKey("telegram_runs.id"))
+    reported_completeness: Mapped[str] = mapped_column(String(16))
+    reported_status: Mapped[str] = mapped_column(String(16))
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

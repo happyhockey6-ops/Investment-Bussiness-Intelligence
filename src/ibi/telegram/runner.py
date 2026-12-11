@@ -1,25 +1,31 @@
-"""Run a watchlist refresh, then deliver and record independently for each recipient."""
+"""Deliver audited SEC refresh history independently to each recipient."""
 
 import hmac
+import re
+from contextlib import ExitStack
 from datetime import UTC, datetime
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from ibi.core.maintenance import maintenance
-from ibi.data_engine.sec_edgar.ingest import run_ingestion
 from ibi.db.base import get_session_factory
-from ibi.db.models import TelegramDelivery, TelegramRun
+from ibi.db.models import RefreshRunRecord, TelegramDelivery, TelegramRefreshReport, TelegramRun
 from ibi.logging import get_logger, log_context
-from ibi.telegram.digest import digest, resolve_watchlist
+from ibi.telegram.digest import (
+    MAX_RUNS_PER_DIGEST,
+    digest,
+    eligible_run_ids,
+    resolve_watchlist,
+    safe,
+)
 from ibi.telegram.sender import Sender, SendError
+from ibi.updates.reads import load_run
 
 log = get_logger(__name__)
 
 
 def recipients(settings):
-    if not (
-        settings.telegram_bot_token and settings.telegram_chat_ids and settings.telegram_watchlist
-    ):
+    if not (settings.telegram_bot_token and settings.telegram_chat_ids):
         raise ValueError("Telegram configuration incomplete")
     key = settings.telegram_bot_token.get_secret_value().encode()
     for slot, chat in enumerate(settings.telegram_chat_ids.get_secret_value().split(","), 1):
@@ -44,116 +50,151 @@ def complete(settings, day):
         return all(sent(session, day, fp) for _, _, fp in recipients(settings))
 
 
-def run_once(
-    settings,
-    day,
-    *,
-    dry=False,
-    factory=None,
-    refresh=run_ingestion,
-    lock=maintenance,
-    sender=None,
-    clock=lambda: datetime.now(UTC),
-):
-    destinations = list(recipients(settings))
-    factory = factory or get_session_factory(settings)
-    watchlist = settings.telegram_watchlist.split(",")
-    log.info("Waiting for maintenance lock", extra=log_context(operation="telegram.lock"))
-    try:
-        with lock():
-            log.info("Refreshing SEC watchlist", extra=log_context(operation="telegram.refresh"))
-            try:
-                summary = refresh(settings, tickers=watchlist, build_metrics=True)
-                successes = {r.ticker for r in summary.results if r.status == "success"}
-                failures = [q for q in watchlist if q not in successes]
-            except Exception:
-                failures = watchlist
-            # Keep the exact directory used by refresh even if another operator
-            # publishes a new listing snapshot while recipients are being sent.
-            with factory() as session:
-                listings = resolve_watchlist(session, settings)
-    except TimeoutError:
-        log.warning("Maintenance lock busy", extra=log_context(operation="telegram.lock"))
-        return 1
-    failed = bool(failures)
+def _history_notices(session):
+    run = RefreshRunRecord
+    latest = session.scalar(select(func.max(run.id)).where(run.status != "running"))
+    lines = []
+    for run_id in session.scalars(select(run.id).where(run.status == "running").order_by(run.id)):
+        lines.append(f"Refresh #{run_id} is still in progress; it will be reported once finished.")
+        if latest is not None and run_id < latest:
+            lines.append(f"Refresh history is out of order: run #{run_id} is still running")
+            log.warning(
+                "Refresh #%d is running before terminal refresh #%d",
+                run_id,
+                latest,
+                extra=log_context(operation="telegram.refresh_order"),
+            )
+    return lines
+
+
+def _prior_deliveries(session, fp, runs):
+    accessions = sorted(
+        {
+            f.accession_number
+            for run in runs
+            for c in run.companies
+            if c.kind == "changed"
+            for f in c.filings[:3]
+        }
+    )
+    prior = set()
+    delivery = TelegramDelivery
+    for start in range(0, len(accessions), 500):
+        prior.update(
+            session.scalars(
+                select(delivery.accession_number).where(
+                    delivery.chat_fingerprint == fp,
+                    delivery.accession_number.in_(accessions[start : start + 500]),
+                )
+            )
+        )
+    return prior
+
+
+def _failure_category(error):
+    if isinstance(error, SendError):
+        category = str(error)
+        if category in {"network", "invalid_response"} or re.fullmatch(
+            r"http_[1-5][0-9]{2}", category
+        ):
+            return category
+    return "processing"
+
+
+def _check_private_content(messages, settings, destinations):
+    # Credentials are never interpolated. Fail closed if stored display text
+    # happens to contain a configured credential or contact.
+    body = "\n".join(messages)
+    private = (settings.telegram_bot_token.get_secret_value(), settings.sec_user_agent)
+    if any(value and safe(value) in body for value in private):
+        raise ValueError("Private configuration found in digest")
+    if any(
+        re.search(rf"(?<![0-9]){re.escape(chat)}(?![0-9])", body) for _, chat, _ in destinations
+    ):
+        raise ValueError("Private configuration found in digest")
+
+
+def _deliver(settings, day, destinations, factory, dry, sender, clock):
+    failed = False
     for slot, chat, fp in destinations:
         start, count = clock(), 0
+        receipt = dict(recipient_slot=slot, chat_fingerprint=fp, report_local_date=day)
         try:
             with factory.begin() as session:
-                # Serialize concurrent CLI/scheduler sends through commit, independently
-                # of the SEC filesystem lock. Released by rollback on process failure.
                 if not dry and session.get_bind().dialect.name == "postgresql":
                     session.execute(text("SELECT pg_advisory_xact_lock(7522940924)"))
-                status, category = "skipped_duplicate", None
-                log.info(
-                    "Select recipient %d", slot, extra=log_context(operation="telegram.select")
-                )
-                if not sent(session, day, fp):
-                    messages, accessions = digest(
-                        session, settings, day, start, fp, failures, listings=listings
-                    )
-                    if dry:
-                        print(f"recipient {slot}", *messages, sep="\n")
-                        continue
-                    log.info(
-                        "Send recipient %d", slot, extra=log_context(operation="telegram.send")
-                    )
-                    # Start the initial pacing interval after acquiring the
-                    # cross-process lock, including across concurrent recipients.
-                    transport = sender or Sender(settings.telegram_bot_token)
-                    try:
-                        for message in messages:
-                            transport.send(chat, message)
-                            count += 1
-                    except SendError as exc:
-                        status, category, failed = "failed", str(exc), True
-                    else:
-                        status = "sent"
-                        for accession in accessions:
-                            session.add(
-                                TelegramDelivery(
-                                    recipient_slot=slot,
-                                    chat_fingerprint=fp,
-                                    report_local_date=day,
-                                    accession_number=accession,
-                                    sent_at=clock(),
-                                )
+                if sent(session, day, fp):
+                    if not dry:
+                        session.add(
+                            TelegramRun(
+                                **receipt,
+                                status="skipped_duplicate",
+                                messages_sent=0,
+                                started_at=start,
+                                finished_at=clock(),
                             )
-                if not dry:
-                    session.add(
-                        TelegramRun(
-                            recipient_slot=slot,
-                            chat_fingerprint=fp,
-                            report_local_date=day,
-                            status=status,
-                            messages_sent=count,
-                            error_category=category,
-                            started_at=start,
-                            finished_at=clock(),
                         )
+                    continue
+                ids = eligible_run_ids(session, fp)
+                ciks, notices = resolve_watchlist(session, settings)
+                runs = [
+                    load_run(session, run_id, company_ciks=ciks)
+                    for run_id in ids[:MAX_RUNS_PER_DIGEST]
+                ]
+                messages, accessions, included = digest(
+                    runs,
+                    day,
+                    settings.telegram_timezone,
+                    _prior_deliveries(session, fp, runs),
+                    notices=[*_history_notices(session), *notices],
+                    pending=len(ids) - len(runs),
+                )
+                _check_private_content(messages, settings, destinations)
+                if dry:
+                    print(f"recipient {slot}", *messages, sep="\n")
+                    continue
+                transport = sender or Sender(settings.telegram_bot_token)
+                for message in messages:
+                    transport.send(chat, message)
+                    count += 1
+                finished = clock()
+                sent_run = TelegramRun(
+                    **receipt,
+                    status="sent",
+                    messages_sent=count,
+                    started_at=start,
+                    finished_at=finished,
+                )
+                session.add(sent_run)
+                session.flush()
+                session.add_all(
+                    TelegramRefreshReport(
+                        **receipt,
+                        refresh_run_id=run.run_id,
+                        telegram_run_id=sent_run.id,
+                        reported_completeness="complete"
+                        if run.completeness == "complete"
+                        else "incomplete",
+                        reported_status=run.status,
+                        sent_at=finished,
                     )
-            log.info(
-                "Record recipient %d: %s (%s)",
-                slot,
-                status,
-                category or "ok",
-                extra=log_context(operation="telegram.record"),
-            )
-        except Exception:
+                    for run in runs[:included]
+                )
+                session.add_all(
+                    TelegramDelivery(**receipt, accession_number=accession, sent_at=finished)
+                    for accession in accessions
+                )
+        except Exception as error:
             failed = True
             if not dry:
-                # The send/receipt transaction rolled back. Record only a category,
-                # never a URL-bearing exception. A database outage may prevent this.
                 try:
                     with factory.begin() as audit:
                         audit.add(
                             TelegramRun(
-                                recipient_slot=slot,
-                                chat_fingerprint=fp,
-                                report_local_date=day,
+                                **receipt,
                                 status="failed",
                                 messages_sent=count,
-                                error_category="processing",
+                                error_category=_failure_category(error),
                                 started_at=start,
                                 finished_at=clock(),
                             )
@@ -168,3 +209,32 @@ def run_once(
                 "Recipient %d processing failed", slot, extra=log_context(operation="telegram")
             )
     return int(failed)
+
+
+def run_once(
+    settings,
+    day,
+    *,
+    dry=False,
+    factory=None,
+    lock=maintenance,
+    sender=None,
+    clock=lambda: datetime.now(UTC),
+):
+    destinations = list(recipients(settings))
+    log.info("Waiting for maintenance lock", extra=log_context(operation="telegram.lock"))
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(lock())
+        except TimeoutError:
+            log.warning("Maintenance lock busy", extra=log_context(operation="telegram.lock"))
+            return 1
+        return _deliver(
+            settings,
+            day,
+            destinations,
+            factory or get_session_factory(settings),
+            dry,
+            sender,
+            clock,
+        )

@@ -441,3 +441,9 @@ of silently accepting a different schema.
 - Phase 2B: review of the concept→tag map v1; definitions for ROIC;
   whether to ingest paginated submissions history and filing XBRL
   instances (required before any 8-K can qualify as a basis).
+
+## D8 · Telegram scope follows the tracked universe
+
+Telegram delivers audited refresh history from the tracked-company universe.
+Its optional watchlist filters display. Run completeness and recipient
+eligibility apply to the entire audit.

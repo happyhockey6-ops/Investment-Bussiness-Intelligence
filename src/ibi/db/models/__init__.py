@@ -23,7 +23,7 @@ from ibi.db.models.refresh import RefreshItemRecord, RefreshMetricCheckRecord, R
 from ibi.db.models.research import ResearchRecord
 from ibi.db.models.security_listing import SecurityListingRecord
 from ibi.db.models.source import SourceDocumentRecord
-from ibi.db.models.telegram import TelegramDelivery, TelegramRun
+from ibi.db.models.telegram import TelegramDelivery, TelegramRefreshReport, TelegramRun
 from ibi.db.models.thesis import ScenarioRecord, ThesisRecord
 from ibi.db.models.tracked_company import TrackedCompanyRecord
 
@@ -54,6 +54,7 @@ __all__ = [
     "SourceDocumentRecord",
     "ScenarioRecord",
     "TelegramDelivery",
+    "TelegramRefreshReport",
     "TelegramRun",
     "ThesisRecord",
     "TrackedCompanyRecord",

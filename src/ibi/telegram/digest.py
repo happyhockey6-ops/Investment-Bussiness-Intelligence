@@ -1,33 +1,56 @@
-"""Render only evidenced filings and stored calculations that fit in this delivery."""
+"""Select undelivered refresh IDs and render their stored audit history."""
 
-from datetime import timedelta
+import re
+from collections import defaultdict
 from html import escape
-from urllib.parse import quote
 
 from sqlalchemy import select
 
-from ibi.core.epistemics import EpistemicLabel
-from ibi.data_engine.sec_edgar.listings import Listing, resolve_ticker
-from ibi.db.models import FilingRecord, SourceDocumentRecord, TelegramDelivery
-from ibi.financial_engine.results_store import filing_calculations
-from ibi.research.fundamentals import filing_url
+from ibi.core.formatting import _exact_value
+from ibi.db.models import RefreshRunRecord, TelegramRefreshReport
+from ibi.universe import _tracked_matches
+from ibi.updates.model import summary_facts
 
-UNAVAILABLE = "Unavailable or unverified"
 PRICES = "Market prices and valuation: not available (no price data source yet)."
 FOOTER = (
     "Source: SEC EDGAR. Information only — not investment advice. No buy/sell signals or rankings."
 )
-NO_NEWS = "No new verified SEC filings for your watchlist"
+NO_NEWS = "No completed SEC refresh since the last update."
+MAX_RUNS_PER_DIGEST = 14
+MAX_MESSAGES = 10
+_DETAIL_HINT = "Full details: open What's New in Trusty"
+_KINDS = ("changed", "no_new_data", "failed", "interrupted", "inconsistent", "unchanged")
+_CATEGORIES = {
+    "rate_limited",
+    "upstream_unavailable",
+    "malformed_payload",
+    "fact_conflict",
+    "snapshot_write",
+    "baseline_unsafe",
+    "metrics",
+    "internal",
+    "rate_limited_aborted",
+    "runtime_exceeded",
+    "interrupted",
+}
 
 
 def safe(value):
     return escape(" ".join(str(value).split()))
 
 
-def label(value):
-    # Listing names and symbols come from external text columns without length limits.
-    text = " ".join(value.split())
-    return safe(text[:128] + ("…" if len(text) > 128 else ""))
+def _text(value):
+    # Stored display text may contain links. Only the explicit SEC filing URL
+    # field may introduce a link to a message.
+    return safe(
+        re.sub(
+            r"(?i)(?:[a-z][a-z0-9+.-]*://|www\.)\S+"
+            r"|\b(?:[a-z0-9-]+\.)+(?:ts\.net|internal|local|lan)\b"
+            r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
+            "[address omitted]",
+            str(value),
+        )
+    )
 
 
 def parts(lines):
@@ -44,98 +67,202 @@ def parts(lines):
 
 
 def resolve_watchlist(session, settings):
-    return {q: resolve_ticker(session, q) for q in settings.telegram_watchlist.split(",")}
-
-
-def digest(session, settings, day, now, fingerprint, failures, *, listings=None):
-    companies = {}
-    unavailable = [f"{safe(q)}: SEC refresh failed; showing last stored data" for q in failures]
-    if listings is None:
-        listings = resolve_watchlist(session, settings)
-    for q, listing in listings.items():
-        if isinstance(listing, Listing):
-            companies.setdefault(listing.entity_id, listing)
+    if not settings.telegram_watchlist:
+        return None, ()
+    ciks, notices = set(), []
+    for query in settings.telegram_watchlist.split(","):
+        matches = _tracked_matches(session, query)
+        if len(matches) == 1:
+            ciks.add(matches[0].cik)
         else:
-            unavailable.append(f"{safe(q)}: exact SEC listing unavailable or conflicting")
-    filings = session.execute(
-        select(FilingRecord, SourceDocumentRecord)
-        .outerjoin(SourceDocumentRecord, FilingRecord.source_document_id == SourceDocumentRecord.id)
+            suffix = "ambiguous; use the CIK" if matches else "not a tracked company"
+            notices.append(f"{_text(query)}: {suffix}")
+    return ciks, notices
+
+
+def eligible_run_ids(session, fingerprint):
+    run = RefreshRunRecord
+    reported = (
+        select(TelegramRefreshReport.id)
         .where(
-            FilingRecord.entity_id.in_(companies),
-            FilingRecord.filing_date.between(
-                day - timedelta(days=settings.telegram_lookback_days - 1), day
-            ),
-            FilingRecord.known_available_at <= now,
-            FilingRecord.accession_number.not_in(
-                select(TelegramDelivery.accession_number).where(
-                    TelegramDelivery.chat_fingerprint == fingerprint
-                )
-            ),
+            TelegramRefreshReport.chat_fingerprint == fingerprint,
+            TelegramRefreshReport.refresh_run_id == run.id,
         )
-        .order_by(FilingRecord.filing_date, FilingRecord.accession_number)
-    ).all()
-    verified = []
-    for f, source in filings:
-        if source and source.source == "SEC EDGAR" and (source.content_sha256 or "").strip():
-            verified.append(f)
-        else:
-            unavailable.append(
-                f"{label(companies[f.entity_id].ticker)} {safe(f.accession_number)}"
-                " — filing provenance unverified"
+        .exists()
+    )
+    return list(
+        session.scalars(select(run.id).where(run.status != "running", ~reported).order_by(run.id))
+    )
+
+
+def _ticker(ref):
+    return _text(ref.ticker or ref.entity_id)
+
+
+def _period(start, end):
+    return f"Fiscal year {safe(start)} to {safe(end)}" if start else f"As of {safe(end)}"
+
+
+def _company_lines(company, seen, receipts):
+    yield f"{_ticker(company.ref)} · {_text(company.ref.name)}"
+    for filing in company.filings[:3]:
+        url = filing.sec_url
+        if not re.fullmatch(
+            r"https://www\.sec\.gov/Archives/edgar/data/[0-9]+/[0-9]+/[a-zA-Z0-9_./%-]{1,1024}",
+            url,
+        ) or ".." in url.split("/"):
+            yield f"{_text(filing.form_type)} · {safe(filing.filing_date)} · SEC link unavailable"
+            continue
+        repeated = filing.accession_number in seen
+        suffix = " (previously reported)" if repeated else ""
+        yield f"{_text(filing.form_type)} · {safe(filing.filing_date)} · {safe(url)}{suffix}"
+        if not repeated:
+            receipts.append(filing.accession_number)
+            seen.add(filing.accession_number)
+    for fact in summary_facts(company, 6):
+        yield (
+            f"{_text(fact.line_label)}: {safe(_exact_value(fact.value))} {_text(fact.unit)} · "
+            f"{_period(fact.start_date, fact.period_end_date)}"
+        )
+    for metric in company.metrics[:6]:
+        value = (
+            f"{safe(_exact_value(metric.value))} {_text(metric.unit)}"
+            if metric.value is not None
+            else _text(metric.reason_code or metric.status)
+        )
+        yield (
+            f"Calculation · {_text(metric.label)}: {value}"
+            f" · period end {safe(metric.period_end_date)}"
+            f" · v{_text(metric.calculation_version)}/{_text(metric.selection_policy_version)}"
+        )
+    for rows, cap, name in (
+        (company.filings, 3, "filings"),
+        (company.key_facts, 6, "key facts"),
+        (company.metrics, 6, "calculations"),
+    ):
+        if len(rows) > cap:
+            yield f"+{len(rows) - cap} more {name}"
+    if company.metrics_status == "failed":
+        yield "Metric calculation failed"
+
+
+def _sections(runs, prior):
+    """Keep whole-run warnings separate from optional company rows."""
+    seen, receipts, sections = set(prior), [], []
+    for run in runs:
+        affected = ", ".join(map(_ticker, run.affected))
+        complete = run.completeness == "complete"
+        status = "Complete" if complete else "INCOMPLETE"
+        title = f"Refresh #{run.run_id} · {status} · {_text(run.status)}"
+        if not complete:
+            reasons = "; ".join(map(_text, run.incomplete_reasons))
+            title += f" — {reasons}; affected: {affected or 'none identified'}"
+        protected = [title]
+        if complete and run.affected:
+            protected.append(
+                f"{len(run.affected)} companies did not refresh successfully: {affected}"
             )
-    # Reserve space for mandatory notices even with a large unverified backlog.
-    notices = []
-    for item in unavailable:
-        if len(parts([*notices, item])) > 4:
-            notices.append(f"{len(unavailable) - len(notices)} additional unavailable items")
-            break
-        notices.append(item)
-    unavailable = notices
-    facts, metrics, accessions = [], [], []
-    deferred = "Additional verified filings deferred to a later digest."
 
-    def render(pending):
-        lines = (
-            [
-                "Confirmed facts (SEC)",
-                *facts,
-                "Calculated metrics",
-                *(metrics or ["No eligible stored calculations."]),
-            ]
-            if facts
-            else (["Verified SEC filings pending delivery"] if pending else [NO_NEWS])
-        )
-        return parts(
-            [*lines, UNAVAILABLE, *unavailable, *([deferred] if pending else []), PRICES, FOOTER]
-        )
-
-    for index, f in enumerate(verified):
-        company = companies[f.entity_id]
-        url = filing_url(
-            company.cik,
-            f.accession_number,
-            quote(f.primary_document, safe="/") if f.primary_document else None,
-        )
-        if len(safe(url).encode("utf-16-le")) > 8192:
-            # SEC's filing index is a verified source even for an oversized document URL.
-            url = filing_url(company.cik, f.accession_number, None)
-        facts.append(
-            f"{label(company.name)} ({label(company.ticker)}) · {safe(f.form_type)} · "
-            f"{f.filing_date} · {safe(f.accession_number)}"
-        )
-        facts.append(safe(url))
-        start = len(metrics)
-        for metric, value, unit, end, version in filing_calculations(
-            session, f.entity_id, f.accession_number, now
+        groups, errors, full, compact = defaultdict(list), defaultdict(list), [], []
+        for company in sorted(
+            run.companies, key=lambda c: (_KINDS.index(c.kind), _ticker(c.ref), c.ref.cik)
         ):
-            metrics.append(
-                f"{label(company.ticker)} {safe(f.accession_number)} · {safe(metric)} · "
-                f"{value} {safe(unit)} · period end {end} · version {safe(version)} · "
-                f"{EpistemicLabel.CALCULATION.value}"
+            ticker = _ticker(company.ref)
+            groups[company.kind].append(ticker)
+            category = company.error_category
+            if company.kind in {"failed", "interrupted"} or company.metrics_status == "failed":
+                errors[category if category in _CATEGORIES else "internal"].append(ticker)
+            extra = " · metrics failed" if company.metrics_status == "failed" else ""
+            kind = company.kind.replace("_", " ")
+            compact.append(
+                f"{ticker} · {kind} · {len(company.filings)} filings · "
+                f"{len(company.key_facts)} key facts · {len(company.metrics)} calculations{extra}"
             )
-        if len(render(index + 1 < len(verified))) > 10:
-            del facts[-2:]
-            del metrics[start:]
-            break
-        accessions.append(f.accession_number)
-    return render(len(accessions) < len(verified)), accessions
+            if company.kind == "changed":
+                full.extend(_company_lines(company, seen, receipts))
+            elif company.metrics_status == "failed":
+                full.append(f"{ticker} · Metric calculation failed")
+        if groups["no_new_data"]:
+            full.append("No new data: " + ", ".join(groups["no_new_data"]))
+        if unchanged := groups["unchanged"]:
+            suffix = f" · {', '.join(unchanged)}" if len(unchanged) <= 20 else ""
+            full.append(f"Unchanged: {len(unchanged)} companies{suffix}")
+        protected.extend(f"Errors: {key} — {', '.join(tickers)}" for key, tickers in errors.items())
+        if groups["inconsistent"]:
+            protected.append("Inconsistent evidence: " + ", ".join(groups["inconsistent"]))
+        sections.append((protected, full, compact))
+    return sections, receipts
+
+
+def _pack(lines):
+    bounded = []
+    for line in lines:
+        if len(line.encode("utf-16-le")) <= 8192:
+            bounded.append(line)
+            continue
+        # Preserve all text and keep HTML entities whole even for very long
+        # protected lines. No split changes the existing message splitter.
+        chunk, size = [], 0
+        for match in re.finditer(r"&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-z]+);|.", line):
+            token = match[0]
+            width = len(token.encode("utf-16-le"))
+            if size + width > 8192:
+                bounded.append("".join(chunk))
+                chunk, size = [], 0
+            chunk.append(token)
+            size += width
+        bounded.append("".join(chunk))
+    return parts(bounded)
+
+
+def digest(runs, day, timezone, prior=(), *, notices=(), pending=0):
+    """Return messages, shown accessions and the count of runs represented."""
+    header = f"Trusty SEC update · {safe(day)} ({safe(timezone)})"
+    original = len(runs)
+    runs = sorted(runs, key=lambda run: run.run_id)[:MAX_RUNS_PER_DIGEST]
+    pending += original - len(runs)
+    while True:
+        sections, receipts = _sections(runs, prior)
+        prefix = [header, *([NO_NEWS] if not runs else [])]
+        suffix = list(notices)
+        if pending:
+            suffix.append(
+                f"{pending} more refresh runs pending — they will be reported in the next update."
+            )
+
+        def render(mode, count=None, *, prefix=prefix, sections=sections, suffix=suffix):
+            lines = list(prefix)
+            total = sum(len(compact) for _, _, compact in sections)
+            left = total if count is None else count
+            for protected, full, compact in sections:
+                lines.extend(protected)
+                lines.extend(full if mode == "full" else compact[:left])
+                left = max(0, left - len(compact))
+            lines.extend(suffix)
+            if mode != "full":
+                lines.append(_DETAIL_HINT)
+            if count is not None:
+                lines.append(f"+{total - count} companies — see What's New")
+            return _pack([*lines, PRICES, FOOTER])
+
+        for mode in ("full", "compact"):
+            messages = render(mode)
+            if len(messages) <= MAX_MESSAGES:
+                return messages, receipts if mode == "full" else [], len(runs)
+
+        messages = render("compact", 0)
+        if len(messages) <= MAX_MESSAGES:
+            # Fill the remaining space with an ordered prefix of company rows.
+            low, high = 0, sum(len(compact) for _, _, compact in sections)
+            while low + 1 < high:
+                middle = (low + high) // 2
+                candidate = render("compact", middle)
+                if len(candidate) <= MAX_MESSAGES:
+                    low, messages = middle, candidate
+                else:
+                    high = middle
+            return messages, [], len(runs)
+        if len(runs) <= 1:
+            raise ValueError("Protected Telegram digest text exceeds the delivery budget")
+        runs.pop()
+        pending += 1

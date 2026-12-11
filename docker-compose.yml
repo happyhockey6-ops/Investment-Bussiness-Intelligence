@@ -101,13 +101,13 @@ services:
     mem_limit: ${TRUSTY_TELEGRAM_MEMORY:-768m}
     environment:
       <<: *settings
-      IBI_SEC_USER_AGENT: ${IBI_SEC_USER_AGENT:-}
       IBI_TELEGRAM_BOT_TOKEN: ${IBI_TELEGRAM_BOT_TOKEN:-}
       IBI_TELEGRAM_CHAT_IDS: ${IBI_TELEGRAM_CHAT_IDS:-}
       IBI_TELEGRAM_WATCHLIST: ${IBI_TELEGRAM_WATCHLIST:-}
       IBI_TELEGRAM_TIMEZONE: ${IBI_TELEGRAM_TIMEZONE:-UTC}
       IBI_TELEGRAM_SEND_AT: ${IBI_TELEGRAM_SEND_AT:-07:30}
-      IBI_TELEGRAM_LOOKBACK_DAYS: ${IBI_TELEGRAM_LOOKBACK_DAYS:-7}
+    volumes:
+      - maintenance:/var/lock/trusty:ro
   migrate:
     <<: *tool
     command: [alembic, upgrade, head]

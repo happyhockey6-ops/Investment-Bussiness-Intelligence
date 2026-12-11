@@ -329,10 +329,12 @@ def test_failed_second_message_preserves_backlog_and_retry(engine, harness, deli
         pass
     for cik in range(1, 7):
         assert harness.add(cik) == 0
+    assert harness.run() == 0
+    # Tracked display names are text. Keep the real refresh's canonical names
+    # inside the existing PostgreSQL limit, then exercise multipart output.
     with Session(engine) as session, session.begin():
         for company in session.scalars(select(TrackedCompanyRecord)):
             company.name = "<Fixture>" * 120
-    assert harness.run() == 0
     ids = {row.id for row in all_rows(engine, RefreshRunRecord)}
     assert ids == {10, 11}
     run, sender = delivery
